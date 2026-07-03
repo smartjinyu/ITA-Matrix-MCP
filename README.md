@@ -1,63 +1,148 @@
 # ITA Matrix MCP
 
-FastMCP server for the ITA Matrix by Google web API.
+A FastMCP server for the ITA Matrix by Google web API.
 
-This project was built by inspecting the live ITA Matrix web app bundle and network traffic. Research notes are maintained in [docs/ita-matrix-api.md](docs/ita-matrix-api.md).
+This project exposes ITA Matrix search, result-view, booking-detail, and fare-rule
+workflows as Model Context Protocol tools. It was built by inspecting the live
+ITA Matrix web app bundle and network traffic. Research notes are maintained in
+[docs/ita-matrix-api.md](docs/ita-matrix-api.md).
 
-## Run
+## Prerequisites
 
-```powershell
+- `uv`, including the `uvx` shortcut
+- Python `>=3.13`; `uv` can manage and download Python when allowed
+- An MCP-capable client, such as Codex, Claude Code, or opencode
+
+## Quick Smoke Test
+
+Run the server directly from GitHub:
+
+```bash
+uvx --from git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git ita-matrix-mcp
+```
+
+The server uses stdio by default. When started by an MCP client, the client owns
+the process and communicates with it over stdin/stdout.
+
+For local development from a clone:
+
+```bash
 uv run ita-matrix-mcp
 ```
 
-The server uses stdio by default.
+## Install In Codex
 
-## Tools
+Use the Codex MCP CLI:
 
-- `ita_matrix_list_currencies`
-- `ita_matrix_get_location_code`
-- `ita_matrix_autocomplete_locations`
-- `ita_matrix_find_airports_near_coords`
-- `ita_matrix_build_time_ranges`
-- `ita_matrix_build_date_modifier`
-- `ita_matrix_build_page`
-- `ita_matrix_build_pax`
-- `ita_matrix_build_sort`
-- `ita_matrix_build_search_options`
-- `ita_matrix_build_exact_slice`
-- `ita_matrix_build_top_level_filter`
-- `ita_matrix_build_slice_filter`
-- `ita_matrix_search_exact`
-- `ita_matrix_search_round_trip_exact`
-- `ita_matrix_search_one_way_exact`
-- `ita_matrix_search_multi_city_exact`
-- `ita_matrix_search_calendar`
-- `ita_matrix_extract_calendar_options`
-- `ita_matrix_extract_solution_options`
-- `ita_matrix_extract_slice_solution_options`
-- `ita_matrix_extract_result_metadata`
-- `ita_matrix_extract_booking_details_summary`
-- `ita_matrix_extract_fare_rules_text`
-- `ita_matrix_search_calendar_followup`
-- `ita_matrix_search_calendar_followup_from_option`
-- `ita_matrix_search_raw`
-- `ita_matrix_get_result_view`
-- `ita_matrix_get_by_slice_view`
-- `ita_matrix_get_timebar_view`
-- `ita_matrix_get_slice_selection_complete`
-- `ita_matrix_get_booking_details`
-- `ita_matrix_get_fare_rules`
-- `ita_matrix_get_all_fare_rules_for_solution`
-- `ita_matrix_extract_fare_rule_keys`
-- `ita_matrix_summarize_raw`
-- `ita_matrix_raw_api_request`
-- request-builder helpers for exact, calendar, and summarize requests
+```bash
+codex mcp add ita-matrix -- uvx --from git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git ita-matrix-mcp
+```
 
-The high-level search tools cover exact-date one-way, round-trip, multi-city, and fuzzy calendar searches. Booking details and raw complete fare rules can be fetched for a selected solution. The raw search/summarize/API tools are intentionally exposed so advanced Matrix UI fields and newly discovered parameters are not blocked by a narrow wrapper.
+In the Codex TUI, run `/mcp` to confirm that `ita-matrix` is active.
+
+Equivalent `~/.codex/config.toml` configuration:
+
+```toml
+[mcp_servers.ita_matrix]
+command = "uvx"
+args = ["--from", "git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git", "ita-matrix-mcp"]
+startup_timeout_sec = 30
+tool_timeout_sec = 180
+```
+
+Codex also supports project-scoped `.codex/config.toml` files for trusted
+projects if you want this server available only in one repository.
+
+## Install In Claude Code
+
+Add the stdio server to your user-level Claude Code MCP configuration:
+
+```bash
+claude mcp add -s user ita-matrix -- uvx --from git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git ita-matrix-mcp
+claude mcp list
+```
+
+Scope options:
+
+- `-s user`: available globally for your user
+- `-s local`: project-local configuration
+- `-s project`: shared project configuration
+
+Inside Claude Code, use `/mcp` to inspect configured MCP servers and their
+connection status.
+
+## Install In opencode
+
+Add the server to `opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "ita-matrix": {
+      "type": "local",
+      "command": [
+        "uvx",
+        "--from",
+        "git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git",
+        "ita-matrix-mcp"
+      ],
+      "enabled": true,
+      "timeout": 30000
+    }
+  }
+}
+```
+
+Restart opencode after changing the config so it can start the MCP server and
+fetch the tool list.
+
+## Tool Coverage
+
+Search workflows:
+
+- Exact-date one-way, round-trip, and multi-city searches
+- Fuzzy calendar searches for one-way and round-trip trips
+- Calendar follow-up searches after selecting a priced date or duration option
+- Raw `/v1/search` requests for advanced or newly discovered Matrix fields
+
+Search construction helpers:
+
+- Passenger counts, pages, sort keys, cabin and availability options
+- Exact-date slices, date flexibility, preferred time windows, routing code, and extension code
+- Top-level and per-slice filters for carriers, stops, time windows, price, warnings, airports, and duration
+
+Result and detail workflows:
+
+- Whole-trip solution extraction
+- By-slice result views and selectable slice options
+- Timebar result views
+- Slice-selection completion
+- Booking details, booking-code summaries, fare-rule keys, and full fare-rule text
+- Raw `/v1/summarize` requests
+
+Metadata and location tools:
+
+- API metadata and local research notes
+- Currency listing
+- Exact airport/city/multi-airport code lookup
+- Location autocomplete
+- Nearby-airport geosearch by coordinates
+- Direct raw requests to discovered Matrix API paths
+
+## Example Prompts
+
+After installing the MCP server in your client, try:
+
+- "Search ITA Matrix for LAX to JFK on 2026-09-10, one passenger, nonstop if possible."
+- "Find the cheapest round-trip calendar options from SFO to HND in October 2026 for 7 to 10 nights."
+- "Get booking details and fare rules for the first returned solution."
 
 ## Development Checks
 
-```powershell
+```bash
 uv run python -m unittest discover -s tests
 uv run python scripts/smoke_test.py
 ```
+
+The smoke test calls the live ITA Matrix backend and can take several minutes.
