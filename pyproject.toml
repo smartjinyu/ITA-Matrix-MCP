@@ -1,0 +1,17 @@
+[project]
+name = "ita-matrix-mcp"
+version = "0.1.0"
+description = "A FastMCP server for ITA Matrix by Google"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "curl-cffi>=0.15.0",
+    "fastmcp>=3.4.2",
+    "pydantic>=2.13.4",
+]
+
+[project.scripts]
+ita-matrix-mcp = "ita_matrix_mcp.server:main"
+
+[tool.uv]
+package = true
