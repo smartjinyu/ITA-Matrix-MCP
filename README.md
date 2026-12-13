@@ -7,8 +7,8 @@ This project exposes ITA Matrix flight search, fuzzy calendar search, result vie
 ## Highlights
 
 - **Lean 11-tool MCP surface** (~75% smaller prompt schema overhead compared to raw helper wrappers)
-- **Server-side `search_id` session cache** (bounded TTL/LRU) so follow-ups (calendar drill-down, pagination/sorting, booking details, fare rules) only pass `search_id` + `option_index`/`solution_id`
-- **Resilient HTTP client** with thread-local `curl-cffi` session pooling, automatic retries on transient HTTP 429/5xx and Matrix availability errors, and `ITA_MATRIX_API_KEY` env override with live Alkali JS bundle key auto-discovery
+- **Server-side `search_id` session & dedupe cache** (bounded TTL/LRU) so follow-ups only pass `search_id` + `option_index`/`solution_id`, identical searches deduplicate for 3 minutes, and static airport/currency lookups cache for 24h (all supporting `force_refresh=true` to bypass cache)
+- **Resilient outbound HTTP client** with per-route pooled `curl-cffi` sessions, `/v1/search` concurrency capping & spacing, round-robin load balancing across direct egress + configured HTTP/SOCKS proxies with unhealthy-route cooldown failover, transient HTTP 429/5xx & Matrix availability retries, and live Alkali JS bundle API key auto-discovery
 - **Self-hosting ready** with Streamable HTTP (`/mcp`), SSE, and `stdio` transports, optional Bearer token authentication (`MCP_AUTH_TOKEN` / `MCP_AUTH_TOKENS` + fail-closed `MCP_REQUIRE_AUTH`), unauthenticated `/health` probe, multi-stage non-root `Dockerfile`, and Portainer-ready `docker-compose.yml`
 
 ## Self-Hosting (Docker / Portainer + Nginx Proxy Manager)

@@ -112,8 +112,16 @@ curl -sS https://ita-mcp.yourdomain.com/health
 Expected response:
 
 ```json
-{"status":"ok","service":"ita-matrix-mcp","version":"0.2.0","auth_enabled":false,"cache_entries":0}
+{"status":"ok","service":"ita-matrix-mcp","version":"0.2.0","auth_enabled":false,"cache_entries":0,"static_cache_entries":0,"outbound_routes":1}
 ```
+
+### D. Outbound Throttling, Proxy Balancing, and Caching
+
+To protect your residential/homelab IP when agents run parallel flight searches:
+
+- **Concurrency & spacing:** `ITA_MATRIX_MAX_CONCURRENT_SEARCHES=2` caps simultaneous `/v1/search` calls, and `ITA_MATRIX_MIN_SEARCH_INTERVAL_SECONDS` enforces minimum spacing per outbound route.
+- **Direct + HTTP/SOCKS proxy balancing:** Set `ITA_MATRIX_HTTP_PROXIES` to a comma-separated list of proxies (e.g. `http://user:pass@proxy1:8080,http://proxy2:8080`). By default (`ITA_MATRIX_PROXY_INCLUDE_DIRECT=true`), outbound requests round-robin across direct egress **and** every configured proxy, with automatic unhealthy-route cooldown (`ITA_MATRIX_PROXY_COOLDOWN_SECONDS=60`) and failover on retries. Proxy credentials are always redacted in logs.
+- **Caching with explicit live refresh:** Static lookups (`lookup_location`, `list_currencies`, `find_airports_near_coords`) are cached for 24h (`ITA_MATRIX_STATIC_CACHE_TTL_SECONDS=86400`) and identical search payloads are deduplicated for 3 minutes (`ITA_MATRIX_SEARCH_DEDUPE_TTL_SECONDS=180`). Every cached tool accepts `force_refresh=true` when you want fresh live data immediately.
 
 ---
 
