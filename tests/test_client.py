@@ -1,10 +1,17 @@
 import os
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 from curl_cffi import requests
 
-from ita_matrix_mcp.client import ItaMatrixApiError, ItaMatrixClient
+from ita_matrix_mcp.client import (
+    ItaMatrixApiError,
+    ItaMatrixClient,
+    parse_proxy_list,
+    redact_proxy_url,
+)
 
 
 class FakeResponse:
@@ -86,7 +93,7 @@ class ClientTests(unittest.TestCase):
 
         seen_keys: list[str] = []
 
-        def fake_send(method, url, *, params, json, headers, timeout):
+        def fake_send(method, url, *, params, json, headers, timeout, proxy_url=None):
             seen_keys.append(params["key"])
             if params["key"] == old_key:
                 return FakeResponse(
@@ -149,6 +156,113 @@ class ClientTests(unittest.TestCase):
         with patch.dict(os.environ, {"ITA_MATRIX_API_KEY": "AIzaSyCustomEnvOverrideKey1234567890123"}):
             client = ItaMatrixClient()
         self.assertEqual(client.api_key, "AIzaSyCustomEnvOverrideKey1234567890123")
+
+    def test_proxy_list_parsing_and_credential_redaction(self) -> None:
+        parsed = parse_proxy_list("http://user:secret@p1:8080, http://p2:8080\nhttp://p2:8080")
+        self.assertEqual(parsed, ("http://user:secret@p1:8080", "http://p2:8080"))
+        self.assertEqual(redact_proxy_url(None), "direct")
+        self.assertEqual(redact_proxy_url("http://user:secret@p1:8080"), "http://***@p1:8080")
+        self.assertEqual(redact_proxy_url("socks5://p2:1080"), "socks5://p2:1080")
+
+    def test_proxy_round_robin_balances_direct_and_proxies(self) -> None:
+        client = ItaMatrixClient(
+            http_proxies=("http://proxy1:8080", "http://proxy2:8080"),
+            proxy_include_direct=True,
+            max_retries=0,
+        )
+        seen_routes: list[str | None] = []
+
+        def fake_send(method, url, *, params, json, headers, timeout, proxy_url=None):
+            seen_routes.append(proxy_url)
+            return FakeResponse(200, {"ok": True})
+
+        with patch.object(ItaMatrixClient, "_send_http_request", side_effect=fake_send):
+            for _ in range(4):
+                client.request("GET", "/v1/currencies")
+
+        self.assertEqual(
+            seen_routes,
+            [None, "http://proxy1:8080", "http://proxy2:8080", None],
+        )
+
+    def test_proxy_only_mode_excludes_direct(self) -> None:
+        client = ItaMatrixClient(
+            http_proxies=("http://proxy1:8080", "http://proxy2:8080"),
+            proxy_include_direct=False,
+        )
+        self.assertEqual(client.routes, ("http://proxy1:8080", "http://proxy2:8080"))
+
+    def test_proxy_failover_and_cooldown_skips_failing_route(self) -> None:
+        client = ItaMatrixClient(
+            http_proxies=("http://proxy1:8080",),
+            proxy_include_direct=True,
+            max_retries=1,
+            retry_backoff_seconds=0,
+            proxy_cooldown_seconds=60.0,
+        )
+        seen_routes: list[str | None] = []
+
+        def fake_send(method, url, *, params, json, headers, timeout, proxy_url=None):
+            seen_routes.append(proxy_url)
+            if proxy_url is None:
+                raise requests.RequestsError("direct connection blocked")
+            return FakeResponse(200, {"ok": True})
+
+        with patch.object(ItaMatrixClient, "_send_http_request", side_effect=fake_send):
+            # 1st call tries direct (fails -> cooled down) -> fails over to proxy1
+            self.assertEqual(client.request("GET", "/v1/currencies"), {"ok": True})
+            # 2nd call skips cooled-down direct route and goes straight to proxy1
+            self.assertEqual(client.request("GET", "/v1/currencies"), {"ok": True})
+
+        self.assertEqual(seen_routes, [None, "http://proxy1:8080", "http://proxy1:8080"])
+
+    def test_per_route_session_pooling(self) -> None:
+        client = ItaMatrixClient()
+        sessions = [MagicMock(), MagicMock()]
+        with patch("ita_matrix_mcp.client.requests.Session", side_effect=sessions):
+            s_direct = client._get_session(None)
+            s_proxy = client._get_session("http://proxy1:8080")
+            self.assertIs(s_direct, client._get_session(None))
+            self.assertIs(s_proxy, client._get_session("http://proxy1:8080"))
+            self.assertIsNot(s_direct, s_proxy)
+
+        client.close()
+        sessions[0].close.assert_called_once()
+        sessions[1].close.assert_called_once()
+
+    def test_search_concurrency_cap_and_interval_throttle(self) -> None:
+        client = ItaMatrixClient(
+            max_concurrent_searches=1,
+            min_search_interval_seconds=0.05,
+            max_retries=0,
+        )
+        active = 0
+        max_active = 0
+        timestamps: list[float] = []
+        state_lock = threading.Lock()
+
+        def slow_send(method, url, *, params, json, headers, timeout, proxy_url=None):
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+                timestamps.append(time.monotonic())
+            time.sleep(0.03)
+            with state_lock:
+                active -= 1
+            return FakeResponse(200, {"solutionSet": "ok"})
+
+        with patch.object(ItaMatrixClient, "_send_http_request", side_effect=slow_send):
+            threads = [threading.Thread(target=client.search, args=({"name": "specificDatesSlice"},)) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(len(timestamps), 3)
+        self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.045)
+        self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.045)
 
 
 if __name__ == "__main__":

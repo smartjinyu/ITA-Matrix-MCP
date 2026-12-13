@@ -7,9 +7,10 @@ import os
 import re
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from curl_cffi import requests
 
@@ -70,6 +71,41 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def parse_proxy_list(raw: str | None) -> tuple[str, ...]:
+    """Parse a comma- or newline-separated list of proxy URLs."""
+
+    if not raw:
+        return ()
+    proxies: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,\n]+", raw):
+        candidate = part.strip()
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        proxies.append(candidate)
+    return tuple(proxies)
+
+
+def redact_proxy_url(proxy_url: str | None) -> str:
+    """Redact credentials in a proxy URL for safe logging."""
+
+    if proxy_url is None:
+        return "direct"
+    try:
+        parts = urlsplit(proxy_url)
+        if parts.username or parts.password:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port else ""
+            netloc = f"***@{host}{port}"
+            return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except Exception:
+        return "<proxy>"
+
+
 class ItaMatrixApiError(RuntimeError):
     """Raised when the ITA Matrix API returns an error response."""
 
@@ -90,8 +126,12 @@ class ItaMatrixApiError(RuntimeError):
 class ItaMatrixClient:
     """Direct REST client for endpoints exposed by the Matrix web app.
 
-    Uses thread-local `curl_cffi.requests.Session` instances for HTTP/2 + TLS
-    connection pooling without cross-thread libcurl handle contention.
+    Features:
+    - Thread-local `curl_cffi.requests.Session` pooling per egress route
+    - Automatic round-robin load balancing across direct egress + configured HTTP/SOCKS proxies
+      with unhealthy-route cooldown and failover on retry
+    - Bounded concurrency semaphore and per-route minimum interval throttling for `/v1/search`
+    - Automatic Alkali JS bundle public API key discovery on key rejection
     """
 
     api_key: str = field(default_factory=lambda: os.environ.get("ITA_MATRIX_API_KEY") or API_KEY)
@@ -104,17 +144,131 @@ class ItaMatrixClient:
     key_refresh_cooldown_seconds: float = 300.0
     web_url: str = MATRIX_WEB_URL
 
+    # Outbound throttling & proxy pool controls
+    max_concurrent_searches: int = field(
+        default_factory=lambda: _env_int("ITA_MATRIX_MAX_CONCURRENT_SEARCHES", 2)
+    )
+    min_search_interval_seconds: float = field(
+        default_factory=lambda: _env_float("ITA_MATRIX_MIN_SEARCH_INTERVAL_SECONDS", 0.0)
+    )
+    http_proxies: tuple[str, ...] = field(
+        default_factory=lambda: parse_proxy_list(os.environ.get("ITA_MATRIX_HTTP_PROXIES"))
+    )
+    proxy_include_direct: bool = field(
+        default_factory=lambda: _env_bool("ITA_MATRIX_PROXY_INCLUDE_DIRECT", True)
+    )
+    proxy_cooldown_seconds: float = field(
+        default_factory=lambda: _env_float("ITA_MATRIX_PROXY_COOLDOWN_SECONDS", 60.0)
+    )
+
     _thread_local: threading.local = field(default_factory=threading.local, init=False, repr=False)
     _sessions_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _sessions: list[requests.Session] = field(default_factory=list, init=False, repr=False)
     _key_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_key_refresh: float = field(default=0.0, init=False, repr=False)
 
-    def _get_session(self) -> requests.Session:
-        session = getattr(self._thread_local, "session", None)
+    _routes: tuple[str | None, ...] = field(default=(None,), init=False, repr=False)
+    _route_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _route_cursor: int = field(default=0, init=False, repr=False)
+    _route_cooldown_until: dict[str | None, float] = field(default_factory=dict, init=False, repr=False)
+
+    _search_semaphore: threading.BoundedSemaphore | None = field(default=None, init=False, repr=False)
+    _throttle_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _last_search_at_by_route: dict[str | None, float] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.http_proxies, str):
+            self.http_proxies = parse_proxy_list(self.http_proxies)
+        else:
+            self.http_proxies = tuple(p.strip() for p in self.http_proxies if p and p.strip())
+
+        routes: list[str | None] = []
+        if self.proxy_include_direct or not self.http_proxies:
+            routes.append(None)
+        routes.extend(self.http_proxies)
+        self._routes = tuple(routes)
+
+        if self.max_concurrent_searches > 0:
+            self._search_semaphore = threading.BoundedSemaphore(self.max_concurrent_searches)
+
+    @property
+    def routes(self) -> tuple[str | None, ...]:
+        """Ordered outbound routes (`None` represents a direct connection)."""
+
+        return self._routes
+
+    def _select_route(self, *, exclude: set[str | None] | None = None) -> str | None:
+        if len(self._routes) == 1:
+            return self._routes[0]
+
+        excluded = exclude or set()
+        now = time.monotonic()
+        with self._route_lock:
+            n = len(self._routes)
+            start = self._route_cursor % n
+            # 1st pass: healthy & not excluded
+            for offset in range(n):
+                idx = (start + offset) % n
+                route = self._routes[idx]
+                if route in excluded:
+                    continue
+                if self._route_cooldown_until.get(route, 0.0) <= now:
+                    self._route_cursor = (idx + 1) % n
+                    return route
+            # 2nd pass: any non-excluded route (even if in cooldown)
+            for offset in range(n):
+                idx = (start + offset) % n
+                route = self._routes[idx]
+                if route not in excluded:
+                    self._route_cursor = (idx + 1) % n
+                    return route
+            # 3rd pass: all routes excluded; pick next round-robin route
+            route = self._routes[start]
+            self._route_cursor = (start + 1) % n
+            return route
+
+    def _mark_route_unhealthy(self, route: str | None) -> None:
+        if len(self._routes) <= 1 or self.proxy_cooldown_seconds <= 0:
+            return
+        with self._route_lock:
+            self._route_cooldown_until[route] = time.monotonic() + self.proxy_cooldown_seconds
+        logger.warning(
+            "Temporarily cooling down outbound route %s for %.0fs after transient error.",
+            redact_proxy_url(route),
+            self.proxy_cooldown_seconds,
+        )
+
+    def _wait_search_throttle(self, route: str | None) -> None:
+        if self.min_search_interval_seconds <= 0:
+            return
+        wait_seconds = 0.0
+        with self._throttle_lock:
+            now = time.monotonic()
+            last = self._last_search_at_by_route.get(route)
+            if last is not None:
+                elapsed = now - last
+                if elapsed < self.min_search_interval_seconds:
+                    wait_seconds = self.min_search_interval_seconds - elapsed
+                    self._last_search_at_by_route[route] = last + self.min_search_interval_seconds
+                else:
+                    self._last_search_at_by_route[route] = now
+            else:
+                self._last_search_at_by_route[route] = now
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+
+    def _get_session(self, proxy_url: str | None = None) -> requests.Session:
+        sessions_by_route: dict[str | None, requests.Session] | None = getattr(
+            self._thread_local, "sessions_by_route", None
+        )
+        if sessions_by_route is None:
+            sessions_by_route = {}
+            self._thread_local.sessions_by_route = sessions_by_route
+
+        session = sessions_by_route.get(proxy_url)
         if session is None:
             session = requests.Session(impersonate=self.impersonate)
-            self._thread_local.session = session
+            sessions_by_route[proxy_url] = session
             with self._sessions_lock:
                 self._sessions.append(session)
         return session
@@ -130,8 +284,8 @@ class ItaMatrixClient:
                 session.close()
             except Exception:
                 pass
-        if hasattr(self._thread_local, "session"):
-            delattr(self._thread_local, "session")
+        if hasattr(self._thread_local, "sessions_by_route"):
+            delattr(self._thread_local, "sessions_by_route")
 
     def _url(self, path: str) -> str:
         path = path if path.startswith("/") else f"/{path}"
@@ -146,22 +300,23 @@ class ItaMatrixClient:
     def discover_api_key(self) -> str | None:
         """Scrape the live ITA Matrix Alkali JS bundle for the active public API key."""
 
-        session = self._get_session()
+        route = self._select_route()
+        session = self._get_session(route)
+        proxies = _proxy_dict(route)
         timeout = min(self.timeout_seconds, 20.0)
         try:
-            page = session.get(self.web_url, timeout=timeout)
+            page = session.get(self.web_url, timeout=timeout, proxies=proxies)
             if page.status_code >= 400:
                 logger.warning("Failed to fetch Matrix web page for key discovery: HTTP %s", page.status_code)
                 return None
             bundles = _ALKALI_BUNDLE_RE.findall(page.text)
             for bundle_path in bundles:
                 bundle_url = f"https:{bundle_path}" if bundle_path.startswith("//") else bundle_path
-                bundle = session.get(bundle_url, timeout=timeout)
+                bundle = session.get(bundle_url, timeout=timeout, proxies=proxies)
                 if bundle.status_code >= 400:
                     continue
                 keys = _API_KEY_RE.findall(bundle.text)
                 if keys:
-                    # Prefer a key different from the currently failing one if multiple exist.
                     for candidate in keys:
                         if candidate != self.api_key:
                             return candidate
@@ -174,7 +329,6 @@ class ItaMatrixClient:
         if not self.auto_discover_key:
             return False
         with self._key_lock:
-            # Another thread may have already refreshed the key while we waited on the lock.
             if self.api_key != failed_key:
                 return True
             now = time.monotonic()
@@ -196,6 +350,7 @@ class ItaMatrixClient:
         query_params: JsonObject | None = None,
         body: Any = None,
         headers: dict[str, str] | None = None,
+        is_search: bool = False,
     ) -> Any:
         key_refreshed = False
 
@@ -211,6 +366,7 @@ class ItaMatrixClient:
                 params=params,
                 body=body,
                 headers=headers,
+                is_search=is_search,
             )
 
             if response.status_code >= 400:
@@ -239,8 +395,15 @@ class ItaMatrixClient:
         params: JsonObject,
         body: Any,
         headers: dict[str, str] | None,
+        is_search: bool = False,
     ) -> tuple[requests.Response, Any]:
+        failed_routes: set[str | None] = set()
+
         for attempt in range(self.max_retries + 1):
+            route = self._select_route(exclude=failed_routes)
+            if is_search:
+                self._wait_search_throttle(route)
+
             try:
                 response = self._send_http_request(
                     method.upper(),
@@ -249,8 +412,11 @@ class ItaMatrixClient:
                     json=body,
                     headers=self._headers(headers),
                     timeout=self.timeout_seconds,
+                    proxy_url=route,
                 )
             except requests.RequestsError as exc:
+                failed_routes.add(route)
+                self._mark_route_unhealthy(route)
                 if attempt >= self.max_retries:
                     raise ItaMatrixApiError(f"ITA Matrix API network error: {exc}", status_code=None) from exc
                 self._sleep_backoff(attempt)
@@ -259,10 +425,14 @@ class ItaMatrixClient:
             payload = self._decode_response(response)
 
             if attempt < self.max_retries and self._is_transient_response(response.status_code, payload):
+                failed_routes.add(route)
+                if response.status_code in TRANSIENT_HTTP_STATUS_CODES:
+                    self._mark_route_unhealthy(route)
                 logger.warning(
-                    "Transient ITA Matrix response on %s %s (HTTP %s, attempt %d/%d); retrying.",
+                    "Transient ITA Matrix response on %s %s via %s (HTTP %s, attempt %d/%d); retrying.",
                     method.upper(),
                     path,
+                    redact_proxy_url(route),
                     response.status_code,
                     attempt + 1,
                     self.max_retries + 1,
@@ -283,17 +453,20 @@ class ItaMatrixClient:
         json: Any,
         headers: dict[str, str],
         timeout: float,
+        proxy_url: str | None = None,
     ) -> requests.Response:
-        session = self._get_session()
-        return session.request(
-            method,
-            url,
-            params=params,
-            json=json,
-            headers=headers,
-            impersonate=self.impersonate,
-            timeout=timeout,
-        )
+        session = self._get_session(proxy_url)
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "json": json,
+            "headers": headers,
+            "impersonate": self.impersonate,
+            "timeout": timeout,
+        }
+        proxies = _proxy_dict(proxy_url)
+        if proxies is not None:
+            kwargs["proxies"] = proxies
+        return session.request(method, url, **kwargs)
 
     def _sleep_backoff(self, attempt: int) -> None:
         delay = self.retry_backoff_seconds * (2**attempt)
@@ -398,7 +571,9 @@ class ItaMatrixClient:
         )
 
     def search(self, request_body: JsonObject) -> Any:
-        return self.request("POST", "/v1/search", body=strip_none(request_body))
+        gate = self._search_semaphore if self._search_semaphore is not None else nullcontext()
+        with gate:
+            return self.request("POST", "/v1/search", body=strip_none(request_body), is_search=True)
 
     def summarize(self, request_body: JsonObject) -> Any:
         return self.request("POST", "/v1/summarize", body=strip_none(request_body))
@@ -416,3 +591,9 @@ def strip_none(value: Any) -> Any:
 
 def _path_part(value: str) -> str:
     return quote(str(value), safe="")
+
+
+def _proxy_dict(proxy_url: str | None) -> dict[str, str] | None:
+    if not proxy_url:
+        return None
+    return {"http": proxy_url, "https": proxy_url}
