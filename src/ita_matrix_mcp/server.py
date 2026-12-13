@@ -6,6 +6,9 @@ import argparse
 import logging
 import os
 import sys
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -37,8 +40,8 @@ from .builders import (
     extract_slice_solution_options,
     extract_solution_options,
 )
-from .cache import SearchCache, SearchCacheEntry
-from .client import ItaMatrixApiError, ItaMatrixClient
+from .cache import SearchCache, SearchCacheEntry, TTLCache, canonical_cache_key
+from .client import ItaMatrixApiError, ItaMatrixClient, redact_proxy_url
 from .constants import (
     API_BASE_URL,
     CABIN_CLASSES,
@@ -66,6 +69,10 @@ TripType = Annotated[
 CabinClass = Annotated[
     str,
     Field(description="Cabin class: COACH, PREMIUM-COACH, BUSINESS, or FIRST."),
+]
+ForceRefresh = Annotated[
+    bool,
+    Field(description="Bypass cached response and fetch fresh live data from ITA Matrix."),
 ]
 
 
@@ -201,13 +208,43 @@ def _dump_input(value: Any) -> Any:
     return value
 
 
-def _api_result(callable_: Any, *args: Any, **kwargs: Any) -> JsonObject:
+def _log_tool_call(tool_name: str, started_at: float, *, ok: bool, cached: bool = False) -> None:
+    duration_ms = (time.perf_counter() - started_at) * 1000.0
+    logger.info("tool=%s ok=%s cached=%s duration_ms=%.1f", tool_name, ok, cached, duration_ms)
+
+
+def _api_result(
+    tool_name: str,
+    callable_: Any,
+    *args: Any,
+    static_cache: TTLCache | None = None,
+    cache_key: str | None = None,
+    force_refresh: bool = False,
+    **kwargs: Any,
+) -> JsonObject:
+    started_at = time.perf_counter()
+    if static_cache is not None and cache_key is not None and not force_refresh:
+        cached_data = static_cache.get(cache_key)
+        if cached_data is not None:
+            _log_tool_call(tool_name, started_at, ok=True, cached=True)
+            return {"ok": True, "cached": True, "data": cached_data}
+
     try:
-        return {"ok": True, "data": callable_(*args, **kwargs)}
+        data = callable_(*args, **kwargs)
     except ItaMatrixApiError as exc:
+        _log_tool_call(tool_name, started_at, ok=False)
         return {"ok": False, **exc.to_dict()}
     except ValueError as exc:
+        _log_tool_call(tool_name, started_at, ok=False)
         return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
+
+    if static_cache is not None and cache_key is not None:
+        static_cache.set(cache_key, data)
+    _log_tool_call(tool_name, started_at, ok=True, cached=False)
+    result: JsonObject = {"ok": True, "data": data}
+    if static_cache is not None and cache_key is not None:
+        result["cached"] = False
+    return result
 
 
 def _resolve_solution_id(
@@ -246,6 +283,7 @@ def create_server(
     *,
     client: ItaMatrixClient | None = None,
     search_cache: SearchCache | None = None,
+    static_cache: TTLCache | None = None,
     auth_token: str | None = None,
     auth_tokens: str | None = None,
     require_auth: bool | None = None,
@@ -264,9 +302,27 @@ def create_server(
     cache = search_cache or SearchCache(
         max_entries=_env_int("ITA_MATRIX_CACHE_MAX_ENTRIES", 256),
         ttl_seconds=_env_float("ITA_MATRIX_CACHE_TTL_SECONDS", 1800.0),
+        dedupe_ttl_seconds=_env_float("ITA_MATRIX_SEARCH_DEDUPE_TTL_SECONDS", 180.0),
+    )
+    lookup_cache = static_cache or TTLCache(
+        max_entries=_env_int("ITA_MATRIX_STATIC_CACHE_MAX_ENTRIES", 512),
+        ttl_seconds=_env_float("ITA_MATRIX_STATIC_CACHE_TTL_SECONDS", 86400.0),
     )
 
-    server = FastMCP(name="ITA Matrix MCP", auth=auth_provider)
+    @asynccontextmanager
+    async def _lifespan(_server: FastMCP) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            logger.info("Shutting down ITA Matrix MCP server and closing pooled HTTP sessions.")
+            api_client.close()
+
+    server = FastMCP(
+        name="ITA Matrix MCP",
+        version=__version__,
+        auth=auth_provider,
+        lifespan=_lifespan,
+    )
 
     @server.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> JSONResponse:
@@ -279,6 +335,8 @@ def create_server(
                 "version": __version__,
                 "auth_enabled": bool(token_map),
                 "cache_entries": cache.size(),
+                "static_cache_entries": lookup_cache.size(),
+                "outbound_routes": len(api_client.routes),
             }
         )
 
@@ -350,10 +408,12 @@ def create_server(
         summarizer_set: str = "wholeTrip",
         page: int = 1,
         page_size: int = 25,
+        force_refresh: ForceRefresh = False,
         include_raw: bool = False,
     ) -> JsonObject:
         """Search exact-date flights (one-way, round-trip, or multi-city) and cache search_id for follow-ups."""
 
+        started_at = time.perf_counter()
         try:
             request = build_exact_search_request(
                 slices=_dump_input(slices),
@@ -371,11 +431,30 @@ def create_server(
                 sorts=sorts,
                 filter_=filters,
             )
+        except ValueError as exc:
+            _log_tool_call("ita_matrix_search_flights", started_at, ok=False)
+            return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
+
+        if not force_refresh:
+            cached_entry = cache.find_recent(kind="exact", request=request)
+            if cached_entry is not None:
+                _log_tool_call("ita_matrix_search_flights", started_at, ok=True, cached=True)
+                result: JsonObject = {
+                    "ok": True,
+                    "cached": True,
+                    "search_id": cached_entry.search_id,
+                    "metadata": cached_entry.metadata,
+                    "options": cached_entry.options,
+                }
+                if include_raw and cached_entry.raw is not None:
+                    result["raw"] = cached_entry.raw
+                return result
+
+        try:
             response = api_client.search(request)
         except ItaMatrixApiError as exc:
+            _log_tool_call("ita_matrix_search_flights", started_at, ok=False)
             return {"ok": False, **exc.to_dict()}
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
         options = (
             extract_slice_solution_options(response)
@@ -389,9 +468,13 @@ def create_server(
             session=response.get("session"),
             solution_set=response.get("solutionSet"),
             options=options,
+            metadata=metadata,
+            raw=response,
         )
-        result: JsonObject = {
+        _log_tool_call("ita_matrix_search_flights", started_at, ok=True, cached=False)
+        result = {
             "ok": True,
+            "cached": False,
             "search_id": entry.search_id,
             "metadata": metadata,
             "options": options,
@@ -420,10 +503,12 @@ def create_server(
         filters: JsonObject | None = None,
         extra_slice_fields: JsonObject | None = None,
         page_size: int = 25,
+        force_refresh: ForceRefresh = False,
         include_raw: bool = False,
     ) -> JsonObject:
         """Run a fuzzy calendar price search across a date window and cache search_id for follow-up."""
 
+        started_at = time.perf_counter()
         try:
             request = build_calendar_search_request(
                 trip_type=trip_type,
@@ -445,11 +530,30 @@ def create_server(
                 filter_=filters,
                 extra_slice_fields=extra_slice_fields,
             )
+        except ValueError as exc:
+            _log_tool_call("ita_matrix_search_calendar", started_at, ok=False)
+            return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
+
+        if not force_refresh:
+            cached_entry = cache.find_recent(kind="calendar", request=request)
+            if cached_entry is not None:
+                _log_tool_call("ita_matrix_search_calendar", started_at, ok=True, cached=True)
+                result: JsonObject = {
+                    "ok": True,
+                    "cached": True,
+                    "search_id": cached_entry.search_id,
+                    "metadata": cached_entry.metadata,
+                    "options": cached_entry.options,
+                }
+                if include_raw and cached_entry.raw is not None:
+                    result["raw"] = cached_entry.raw
+                return result
+
+        try:
             response = api_client.search(request)
         except ItaMatrixApiError as exc:
+            _log_tool_call("ita_matrix_search_calendar", started_at, ok=False)
             return {"ok": False, **exc.to_dict()}
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
         options = extract_calendar_options(response)
         metadata = extract_result_metadata(response)
@@ -459,9 +563,13 @@ def create_server(
             session=response.get("session"),
             solution_set=response.get("solutionSet"),
             options=options,
+            metadata=metadata,
+            raw=response,
         )
-        result: JsonObject = {
+        _log_tool_call("ita_matrix_search_calendar", started_at, ok=True, cached=False)
+        result = {
             "ok": True,
+            "cached": False,
             "search_id": entry.search_id,
             "metadata": metadata,
             "options": options,
@@ -481,12 +589,15 @@ def create_server(
         page: int = 1,
         page_size: int = 25,
         sorts: str = "default",
+        force_refresh: ForceRefresh = False,
         include_raw: bool = False,
     ) -> JsonObject:
         """Drill into a priced date/duration from a cached calendar search_id and return flight options."""
 
+        started_at = time.perf_counter()
         entry = cache.get(search_id)
         if entry is None:
+            _log_tool_call("ita_matrix_calendar_followup", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Unknown or expired search_id {search_id!r}. Run ita_matrix_search_calendar again.",
@@ -494,6 +605,7 @@ def create_server(
                 "payload": None,
             }
         if not entry.session:
+            _log_tool_call("ita_matrix_calendar_followup", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Cached search {search_id!r} does not contain a calendar session token.",
@@ -530,11 +642,31 @@ def create_server(
                     page_size=page_size,
                     sorts=sorts,
                 )
+        except ValueError as exc:
+            _log_tool_call("ita_matrix_calendar_followup", started_at, ok=False)
+            return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
+
+        if not force_refresh:
+            cached_entry = cache.find_recent(kind="exact", request=request)
+            if cached_entry is not None:
+                _log_tool_call("ita_matrix_calendar_followup", started_at, ok=True, cached=True)
+                result: JsonObject = {
+                    "ok": True,
+                    "cached": True,
+                    "search_id": cached_entry.search_id,
+                    "parent_search_id": search_id,
+                    "metadata": cached_entry.metadata,
+                    "options": cached_entry.options,
+                }
+                if include_raw and cached_entry.raw is not None:
+                    result["raw"] = cached_entry.raw
+                return result
+
+        try:
             response = api_client.search(request)
         except ItaMatrixApiError as exc:
+            _log_tool_call("ita_matrix_calendar_followup", started_at, ok=False)
             return {"ok": False, **exc.to_dict()}
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
         options = (
             extract_slice_solution_options(response)
@@ -548,9 +680,13 @@ def create_server(
             session=response.get("session"),
             solution_set=response.get("solutionSet"),
             options=options,
+            metadata=metadata,
+            raw=response,
         )
-        result: JsonObject = {
+        _log_tool_call("ita_matrix_calendar_followup", started_at, ok=True, cached=False)
+        result = {
             "ok": True,
+            "cached": False,
             "search_id": new_entry.search_id,
             "parent_search_id": search_id,
             "metadata": metadata,
@@ -576,8 +712,10 @@ def create_server(
     ) -> JsonObject:
         """Paginate, sort, filter, or switch view (wholeTrip, bySlice, timebar, bySliceComplete) for a search_id."""
 
+        started_at = time.perf_counter()
         entry = cache.get(search_id)
         if entry is None:
+            _log_tool_call("ita_matrix_get_result_view", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Unknown or expired search_id {search_id!r}. Run a new search first.",
@@ -585,6 +723,7 @@ def create_server(
                 "payload": None,
             }
         if not entry.session or not entry.solution_set:
+            _log_tool_call("ita_matrix_get_result_view", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Cached search {search_id!r} lacks session/solutionSet metadata for summarize views.",
@@ -596,6 +735,7 @@ def create_server(
         if solution_id is not None or option_index is not None:
             resolved_id, err = _resolve_solution_id(entry, solution_id=solution_id, option_index=option_index)
             if err:
+                _log_tool_call("ita_matrix_get_result_view", started_at, ok=False)
                 return {"ok": False, "error": err, "status_code": None, "payload": None}
             resolved_solution = f"{entry.solution_set}/{resolved_id}"
 
@@ -630,8 +770,10 @@ def create_server(
                 )
             response = api_client.summarize(request)
         except ItaMatrixApiError as exc:
+            _log_tool_call("ita_matrix_get_result_view", started_at, ok=False)
             return {"ok": False, **exc.to_dict()}
         except ValueError as exc:
+            _log_tool_call("ita_matrix_get_result_view", started_at, ok=False)
             return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
         if summarizer_set == "bySlice":
@@ -648,7 +790,11 @@ def create_server(
             session=response.get("session") or entry.session,
             solution_set=response.get("solutionSet") or entry.solution_set,
             options=options,
+            metadata=metadata,
+            raw=response,
+            dedupe=False,
         )
+        _log_tool_call("ita_matrix_get_result_view", started_at, ok=True)
         result: JsonObject = {
             "ok": True,
             "search_id": new_entry.search_id,
@@ -669,8 +815,10 @@ def create_server(
     ) -> JsonObject:
         """Get full itinerary details (flight numbers, aircraft, RBDs, fare basis, taxes, fareRuleKeys)."""
 
+        started_at = time.perf_counter()
         entry = cache.get(search_id)
         if entry is None:
+            _log_tool_call("ita_matrix_get_booking_details", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Unknown or expired search_id {search_id!r}. Run a new search first.",
@@ -678,6 +826,7 @@ def create_server(
                 "payload": None,
             }
         if not entry.session or not entry.solution_set:
+            _log_tool_call("ita_matrix_get_booking_details", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Cached search {search_id!r} cannot fetch booking details (missing session/solutionSet).",
@@ -687,6 +836,7 @@ def create_server(
 
         resolved_id, err = _resolve_solution_id(entry, solution_id=solution_id, option_index=option_index)
         if err or not resolved_id:
+            _log_tool_call("ita_matrix_get_booking_details", started_at, ok=False)
             return {"ok": False, "error": err or "Missing solution_id", "status_code": None, "payload": None}
 
         try:
@@ -698,14 +848,17 @@ def create_server(
             )
             response = api_client.summarize(request)
         except ItaMatrixApiError as exc:
+            _log_tool_call("ita_matrix_get_booking_details", started_at, ok=False)
             return {"ok": False, **exc.to_dict()}
         except ValueError as exc:
+            _log_tool_call("ita_matrix_get_booking_details", started_at, ok=False)
             return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
         booking_details = response.get("bookingDetails")
         if isinstance(booking_details, dict):
             cache.store_booking_details(search_id, resolved_id, booking_details)
 
+        _log_tool_call("ita_matrix_get_booking_details", started_at, ok=True)
         return {
             "ok": True,
             "search_id": search_id,
@@ -723,8 +876,10 @@ def create_server(
     ) -> JsonObject:
         """Fetch readable ATPCO fare rules for one fare_keys (e.g. '0/0') or all fares in a cached solution."""
 
+        started_at = time.perf_counter()
         entry = cache.get(search_id)
         if entry is None:
+            _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Unknown or expired search_id {search_id!r}. Run a new search first.",
@@ -732,6 +887,7 @@ def create_server(
                 "payload": None,
             }
         if not entry.session or not entry.solution_set:
+            _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=False)
             return {
                 "ok": False,
                 "error": f"Cached search {search_id!r} cannot fetch fare rules (missing session/solutionSet).",
@@ -741,6 +897,7 @@ def create_server(
 
         resolved_id, err = _resolve_solution_id(entry, solution_id=solution_id, option_index=option_index)
         if err or not resolved_id:
+            _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=False)
             return {"ok": False, "error": err or "Missing solution_id", "status_code": None, "payload": None}
 
         try:
@@ -753,6 +910,7 @@ def create_server(
                     fare_keys=fare_keys,
                 )
                 response = api_client.summarize(request)
+                _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=True)
                 return {
                     "ok": True,
                     "search_id": search_id,
@@ -772,6 +930,7 @@ def create_server(
                 details_response = api_client.summarize(details_request)
                 booking_details = details_response.get("bookingDetails")
                 if not isinstance(booking_details, dict):
+                    _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=False)
                     return {
                         "ok": False,
                         "error": "bookingDetails payload missing from summarize response",
@@ -797,6 +956,7 @@ def create_server(
                         "fareRules": extract_fare_rules_text(rule_response, include_raw=include_raw),
                     }
                 )
+            _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=True)
             return {
                 "ok": True,
                 "search_id": search_id,
@@ -805,8 +965,10 @@ def create_server(
                 "fareRules": fare_rules,
             }
         except ItaMatrixApiError as exc:
+            _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=False)
             return {"ok": False, **exc.to_dict()}
         except ValueError as exc:
+            _log_tool_call("ita_matrix_get_fare_rules", started_at, ok=False)
             return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
     @server.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True})
@@ -816,19 +978,44 @@ def create_server(
         location_type: str | None = None,
         page_size: int = 10,
         page_token: str | None = None,
+        force_refresh: ForceRefresh = False,
     ) -> JsonObject:
         """Resolve an exact airport/city code (exact=True) or autocomplete locations by name (exact=False)."""
 
         if exact:
             resolved_type = location_type or "airportOrMultiAirportCity"
-            return _api_result(api_client.get_location_code, resolved_type, query)
+            normalized_code = query.strip().upper()
+            cache_key = canonical_cache_key("loc_exact", {"type": resolved_type, "code": normalized_code})
+            return _api_result(
+                "ita_matrix_lookup_location",
+                api_client.get_location_code,
+                resolved_type,
+                normalized_code,
+                static_cache=lookup_cache,
+                cache_key=cache_key,
+                force_refresh=force_refresh,
+            )
         resolved_type = location_type or "CITIES_AND_AIRPORTS"
+        normalized_query = query.strip()
+        cache_key = canonical_cache_key(
+            "loc_auto",
+            {
+                "type": resolved_type,
+                "query": normalized_query.lower(),
+                "page_size": page_size,
+                "page_token": page_token,
+            },
+        )
         return _api_result(
+            "ita_matrix_lookup_location",
             api_client.autocomplete_locations,
             resolved_type,
-            query,
+            normalized_query,
             page_size=page_size,
             page_token=page_token,
+            static_cache=lookup_cache,
+            cache_key=cache_key,
+            force_refresh=force_refresh,
         )
 
     @server.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True})
@@ -837,25 +1024,49 @@ def create_server(
         longitude: float,
         radius: float = 50,
         units: str = "MI",
+        force_refresh: ForceRefresh = False,
     ) -> JsonObject:
         """Find airports within a radius (MI or KM) of latitude/longitude coordinates."""
 
+        cache_key = canonical_cache_key(
+            "geo",
+            {
+                "lat": round(latitude, 4),
+                "lon": round(longitude, 4),
+                "radius": radius,
+                "units": units.upper(),
+            },
+        )
         return _api_result(
+            "ita_matrix_find_airports_near_coords",
             api_client.find_airports_near_coords,
             latitude,
             longitude,
             radius=radius,
             units=units,
+            static_cache=lookup_cache,
+            cache_key=cache_key,
+            force_refresh=force_refresh,
         )
 
     @server.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True})
     def ita_matrix_list_currencies(
         page_size: int | None = None,
         page_token: str | None = None,
+        force_refresh: ForceRefresh = False,
     ) -> JsonObject:
         """List currencies supported by ITA Matrix."""
 
-        return _api_result(api_client.list_currencies, page_size=page_size, page_token=page_token)
+        cache_key = canonical_cache_key("currencies", {"page_size": page_size, "page_token": page_token})
+        return _api_result(
+            "ita_matrix_list_currencies",
+            api_client.list_currencies,
+            page_size=page_size,
+            page_token=page_token,
+            static_cache=lookup_cache,
+            cache_key=cache_key,
+            force_refresh=force_refresh,
+        )
 
     @server.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True})
     def ita_matrix_raw_request(
@@ -874,7 +1085,14 @@ def create_server(
                 "status_code": None,
                 "payload": None,
             }
-        return _api_result(api_client.request, method, stripped, query_params=query_params, body=body)
+        return _api_result(
+            "ita_matrix_raw_request",
+            api_client.request,
+            method,
+            stripped,
+            query_params=query_params,
+            body=body,
+        )
 
     return server
 
@@ -962,8 +1180,9 @@ def main(argv: list[str] | None = None) -> None:
     if transport in {"http", "streamable-http"}:
         run_kwargs["stateless_http"] = args.stateless_http
 
+    configured_routes = [redact_proxy_url(route) for route in ItaMatrixClient().routes]
     logger.info(
-        "Starting ITA Matrix MCP server v%s on %s:%s%s (transport=%s, auth=%s, stateless_http=%s)",
+        "Starting ITA Matrix MCP server v%s on %s:%s%s (transport=%s, auth=%s, stateless_http=%s, routes=%s)",
         __version__,
         args.host,
         args.port,
@@ -971,6 +1190,7 @@ def main(argv: list[str] | None = None) -> None:
         transport,
         "enabled" if auth_tokens else "disabled",
         args.stateless_http if transport in {"http", "streamable-http"} else "n/a",
+        configured_routes,
     )
     mcp.run(**run_kwargs)
 

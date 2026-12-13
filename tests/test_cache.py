@@ -1,7 +1,7 @@
 import time
 import unittest
 
-from ita_matrix_mcp.cache import SearchCache
+from ita_matrix_mcp.cache import SearchCache, TTLCache
 
 
 class SearchCacheTests(unittest.TestCase):
@@ -44,6 +44,34 @@ class SearchCacheTests(unittest.TestCase):
         time.sleep(0.08)
         self.assertIsNone(cache.get(entry.search_id))
         self.assertEqual(cache.size(), 0)
+
+    def test_search_dedupe_expires_independently_of_session_ttl(self) -> None:
+        cache = SearchCache(max_entries=4, ttl_seconds=60.0, dedupe_ttl_seconds=0.05)
+        req = {"name": "specificDatesSlice", "inputs": {"slices": [{"origins": ["LAX"]}]}}
+        entry = cache.store(kind="exact", request=req, session="s1", solution_set="set1", options=[])
+
+        found = cache.find_recent(kind="exact", request=req)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.search_id, entry.search_id)
+
+        time.sleep(0.08)
+        # Dedupe window expired, but session follow-up entry is still valid.
+        self.assertIsNone(cache.find_recent(kind="exact", request=req))
+        self.assertIsNotNone(cache.get(entry.search_id))
+
+    def test_ttl_cache_basic_eviction_and_disable(self) -> None:
+        static = TTLCache(max_entries=2, ttl_seconds=60.0)
+        static.set("k1", {"code": "LAX"})
+        static.set("k2", {"code": "JFK"})
+        self.assertEqual(static.get("k1"), {"code": "LAX"})
+        static.set("k3", {"code": "SFO"})
+        self.assertIsNone(static.get("k2"))
+        self.assertEqual(static.get("k3"), {"code": "SFO"})
+
+        disabled = TTLCache(max_entries=2, ttl_seconds=0.0)
+        disabled.set("k1", {"code": "LAX"})
+        self.assertIsNone(disabled.get("k1"))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@ from unittest.mock import MagicMock
 import httpx
 from fastmcp import Client
 
-from ita_matrix_mcp.cache import SearchCache
+from ita_matrix_mcp import __version__
+from ita_matrix_mcp.cache import SearchCache, TTLCache
 from ita_matrix_mcp.server import create_server, mcp
 
 
@@ -230,11 +231,78 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             create_server(auth_token="", auth_tokens="", require_auth=True)
 
+    async def test_search_dedupe_and_force_refresh(self) -> None:
+        fake_client = MagicMock()
+        fake_client.routes = (None,)
+        fake_client.search.side_effect = [
+            {
+                "session": "sess-1",
+                "solutionSet": "set-1",
+                "solutionList": {"solutions": [{"id": "sol-old", "displayTotal": "USD300.00"}]},
+            },
+            {
+                "session": "sess-2",
+                "solutionSet": "set-2",
+                "solutionList": {"solutions": [{"id": "sol-fresh", "displayTotal": "USD285.00"}]},
+            },
+        ]
+
+        server = create_server(client=fake_client, search_cache=SearchCache(dedupe_ttl_seconds=180.0))
+        query = {"slices": [{"origin": "LAX", "destination": "JFK", "date": "2027-03-10"}]}
+        async with Client(server) as client:
+            first = await client.call_tool("ita_matrix_search_flights", query)
+            second = await client.call_tool("ita_matrix_search_flights", query)
+            refreshed = await client.call_tool("ita_matrix_search_flights", {**query, "force_refresh": True})
+
+        self.assertFalse(first.data["cached"])
+        self.assertTrue(second.data["cached"])
+        self.assertEqual(second.data["search_id"], first.data["search_id"])
+        self.assertFalse(refreshed.data["cached"])
+        self.assertNotEqual(refreshed.data["search_id"], first.data["search_id"])
+        self.assertEqual(refreshed.data["options"][0]["id"], "sol-fresh")
+        self.assertEqual(fake_client.search.call_count, 2)
+
+    async def test_static_lookup_caching_and_force_refresh(self) -> None:
+        fake_client = MagicMock()
+        fake_client.routes = (None,)
+        fake_client.get_location_code.side_effect = [
+            {"code": "LAX", "name": "Los Angeles"},
+            {"code": "LAX", "name": "Los Angeles Updated"},
+        ]
+        fake_client.list_currencies.return_value = {"currencies": [{"code": "USD"}]}
+
+        server = create_server(
+            client=fake_client,
+            search_cache=SearchCache(),
+            static_cache=TTLCache(ttl_seconds=86400.0),
+        )
+        async with Client(server) as client:
+            loc1 = await client.call_tool("ita_matrix_lookup_location", {"query": "lax", "exact": True})
+            loc2 = await client.call_tool("ita_matrix_lookup_location", {"query": "LAX", "exact": True})
+            loc3 = await client.call_tool(
+                "ita_matrix_lookup_location",
+                {"query": "LAX", "exact": True, "force_refresh": True},
+            )
+            cur1 = await client.call_tool("ita_matrix_list_currencies", {"page_size": 5})
+            cur2 = await client.call_tool("ita_matrix_list_currencies", {"page_size": 5})
+
+        self.assertFalse(loc1.data["cached"])
+        self.assertTrue(loc2.data["cached"])
+        self.assertFalse(loc3.data["cached"])
+        self.assertEqual(loc3.data["data"]["name"], "Los Angeles Updated")
+        self.assertEqual(fake_client.get_location_code.call_count, 2)
+        self.assertFalse(cur1.data["cached"])
+        self.assertTrue(cur2.data["cached"])
+        self.assertEqual(fake_client.list_currencies.call_count, 1)
+
     async def test_http_health_unauthenticated_and_mcp_bearer_auth(self) -> None:
         secret = "super-secret-homelab-token"
+        fake_client = MagicMock()
+        fake_client.routes = (None, "http://proxy1:8080")
         server = create_server(
-            client=MagicMock(),
+            client=fake_client,
             search_cache=SearchCache(),
+            static_cache=TTLCache(),
             auth_token=secret,
             auth_tokens="",
             require_auth=True,
@@ -249,7 +317,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(health.status_code, 200)
                 body = health.json()
                 self.assertEqual(body["status"], "ok")
+                self.assertEqual(body["version"], __version__)
                 self.assertTrue(body["auth_enabled"])
+                self.assertEqual(body["static_cache_entries"], 0)
+                self.assertEqual(body["outbound_routes"], 2)
 
                 # /mcp without Authorization header must be rejected
                 init_payload = {
@@ -277,7 +348,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(wrong_auth.status_code, 401)
 
-                # /mcp with valid Bearer token succeeds
+                # /mcp with valid Bearer token succeeds and reports package version
                 valid_auth = await http_client.post(
                     "/mcp",
                     json=init_payload,
@@ -285,6 +356,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(valid_auth.status_code, 200)
                 self.assertIn("ITA Matrix MCP", valid_auth.text)
+                self.assertIn(f'"version":"{__version__}"', valid_auth.text)
+
+        fake_client.close.assert_called_once()
 
 
 if __name__ == "__main__":
