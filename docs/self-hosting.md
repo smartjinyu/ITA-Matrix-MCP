@@ -105,7 +105,7 @@ curl -sS https://ita-mcp.yourdomain.com/health
 Expected response:
 
 ```json
-{"status":"ok","service":"ita-matrix-mcp","version":"0.2.0","auth_enabled":false,"cache_entries":0,"static_cache_entries":0,"outbound_routes":1}
+{"status":"ok","service":"ita-matrix-mcp","version":"7dc7f4e","auth_enabled":false,"cache_entries":0,"static_cache_entries":0,"outbound_routes":1}
 ```
 
 ### D. Outbound Throttling, Proxy Balancing, and Caching
@@ -226,8 +226,14 @@ tool_timeout_sec = 180
 
 ## 5. Updating in Portainer
 
-When a new release tag (`vX.Y.Z`) is published on GitHub, GitHub Actions builds and pushes a fresh multi-arch image (`linux/amd64`, `linux/arm64`) to `ghcr.io/smartjinyu/ita-matrix-mcp:latest` and `:X.Y.Z`.
+Every push to `master` that passes lint, unit tests, and Docker smoke tests automatically builds and pushes a fresh multi-arch image (`linux/amd64`, `linux/arm64`) to GitHub Container Registry tagged:
+
+- `ghcr.io/smartjinyu/ita-matrix-mcp:latest`
+- `ghcr.io/smartjinyu/ita-matrix-mcp:sha-<short-commit>`
+- `ghcr.io/smartjinyu/ita-matrix-mcp:<YYYYMMDD>-<short-commit>`
+
+The running commit hash is also reported in `GET /health` (`version`) and MCP server metadata.
 
 In Portainer:
 1. Open your `ita-matrix-mcp` container or stack.
-2. Click **Pull and redeploy** (or pin a specific version tag like `ghcr.io/smartjinyu/ita-matrix-mcp:0.2.0` in `docker-compose.yml`).
+2. Click **Pull and redeploy** to update to the latest `master` build (or pin a specific commit tag like `ghcr.io/smartjinyu/ita-matrix-mcp:sha-7dc7f4e` in `docker-compose.yml` to lock or roll back).

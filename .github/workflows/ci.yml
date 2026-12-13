@@ -1,4 +1,4 @@
-name: CI
+name: CI & Publish
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -45,6 +45,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Compute commit version
+        id: version
+        run: echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -53,6 +57,8 @@ jobs:
         with:
           context: .
           load: true
+          build-args: |
+            BUILD_VERSION=${{ steps.version.outputs.short_sha }}
           tags: ita-matrix-mcp:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -66,6 +72,8 @@ jobs:
           echo "Fail-closed auth check passed."
 
       - name: Smoke test /health and /mcp auth enforcement
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.short_sha }}
         run: |
           docker run -d --name ita-ci-smoke \
             -p 127.0.0.1:8000:8000 \
@@ -80,12 +88,13 @@ jobs:
           trap cleanup EXIT
 
           for i in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:8000/health | grep -q '"auth_enabled":true'; then
-              echo "Health endpoint is ready."
+            health_json=$(curl -sf http://127.0.0.1:8000/health || true)
+            if echo "$health_json" | grep -q '"auth_enabled":true' && echo "$health_json" | grep -q "\"version\":\"${EXPECTED_VERSION}\""; then
+              echo "Health endpoint is ready: $health_json"
               break
             fi
             if [ "$i" -eq 20 ]; then
-              echo "ERROR: Health endpoint did not become ready in time"
+              echo "ERROR: Health endpoint did not report auth_enabled=true and version=${EXPECTED_VERSION}: $health_json"
               exit 1
             fi
             sleep 1
@@ -99,3 +108,64 @@ jobs:
             echo "ERROR: Expected HTTP 401 for unauthenticated /mcp request, got $status"
             exit 1
           fi
+
+  publish-image:
+    name: Publish Multi-Arch GHCR Image
+    runs-on: ubuntu-latest
+    needs: [test-and-lint, docker-smoke]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute GHCR image metadata
+        id: meta_vars
+        run: |
+          short_sha=$(git rev-parse --short=7 HEAD)
+          date_sha="$(date -u +%Y%m%d)-${short_sha}"
+          echo "repo=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "date_sha=${date_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.meta_vars.outputs.repo }}
+          tags: |
+            type=raw,value=latest
+            type=raw,value=sha-${{ steps.meta_vars.outputs.short_sha }}
+            type=raw,value=${{ steps.meta_vars.outputs.date_sha }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BUILD_VERSION=${{ steps.meta_vars.outputs.short_sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

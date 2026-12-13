@@ -13,7 +13,7 @@ This project exposes ITA Matrix flight search, fuzzy calendar search, result vie
 
 ## Self-Hosting (Docker / Portainer + Nginx Proxy Manager)
 
-Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry on every release:
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published automatically to GitHub Container Registry on every push to `master` (tagged `:latest`, `:sha-<commit>`, and `:YYYYMMDD-<commit>`):
 
 ```bash
 docker pull ghcr.io/smartjinyu/ita-matrix-mcp:latest

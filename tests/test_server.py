@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from fastmcp import Client
 
-from ita_matrix_mcp import __version__
+from ita_matrix_mcp import __version__, get_version
 from ita_matrix_mcp.cache import SearchCache, TTLCache
 from ita_matrix_mcp.client import ItaMatrixClient
 from ita_matrix_mcp.server import create_server, mcp
@@ -529,6 +529,28 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f'"version":"{__version__}"', valid_auth.text)
 
         fake_client.close.assert_called_once()
+
+    async def test_build_version_env_overrides_reported_version(self) -> None:
+        fake_client = MagicMock()
+        fake_client.routes = (None,)
+        with patch.dict("os.environ", {"ITA_MATRIX_BUILD_VERSION": "7dc7f4e"}, clear=False):
+            self.assertEqual(get_version(), "7dc7f4e")
+            server = create_server(
+                client=fake_client,
+                search_cache=SearchCache(),
+                static_cache=TTLCache(),
+                auth_token="",
+                auth_tokens="",
+                require_auth=False,
+            )
+            app = server.http_app(path="/mcp", stateless_http=True)
+
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+                    health = await http_client.get("/health")
+                    self.assertEqual(health.status_code, 200)
+                    self.assertEqual(health.json()["version"], "7dc7f4e")
 
 
 if __name__ == "__main__":

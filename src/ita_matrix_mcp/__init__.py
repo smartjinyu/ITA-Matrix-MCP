@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import os
 from importlib.metadata import PackageNotFoundError, version
 
-try:
-    __version__ = version("ita-matrix-mcp")
-except PackageNotFoundError:
-    __version__ = "0.2.0"
 
-from .server import create_server, mcp
+def get_version() -> str:
+    """Return the build version (e.g. git commit SHA in Docker), falling back to package metadata."""
 
-__all__ = ["__version__", "create_server", "mcp"]
+    build_version = os.environ.get("ITA_MATRIX_BUILD_VERSION", "").strip()
+    if build_version:
+        return build_version
+    try:
+        return version("ita-matrix-mcp")
+    except PackageNotFoundError:
+        return "dev"
+
+
+__version__ = get_version()
+
+from .server import create_server, mcp  # noqa: E402
+
+__all__ = ["__version__", "create_server", "get_version", "mcp"]

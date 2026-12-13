@@ -18,7 +18,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__
+from . import get_version
 from .builders import (
     SORT_KEYS,
     TIME_WINDOW_PRESETS,
@@ -319,9 +319,11 @@ def create_server(
             logger.info("Shutting down ITA Matrix MCP server and closing pooled HTTP sessions.")
             api_client.close()
 
+    server_version = get_version()
+
     server = FastMCP(
         name="ITA Matrix MCP",
-        version=__version__,
+        version=server_version,
         auth=auth_provider,
         lifespan=_lifespan,
     )
@@ -334,7 +336,7 @@ def create_server(
             {
                 "status": "ok",
                 "service": "ita-matrix-mcp",
-                "version": __version__,
+                "version": server_version,
                 "auth_enabled": bool(token_map),
                 "cache_entries": cache.size(),
                 "static_cache_entries": lookup_cache.size(),
@@ -1202,8 +1204,8 @@ def main(argv: list[str] | None = None) -> None:
 
     configured_routes = [redact_proxy_url(route) for route in ItaMatrixClient().routes]
     logger.info(
-        "Starting ITA Matrix MCP server v%s on %s:%s%s (transport=%s, auth=%s, stateless_http=%s, routes=%s)",
-        __version__,
+        "Starting ITA Matrix MCP server (%s) on %s:%s%s (transport=%s, auth=%s, stateless_http=%s, routes=%s)",
+        get_version(),
         args.host,
         args.port,
         args.path,
