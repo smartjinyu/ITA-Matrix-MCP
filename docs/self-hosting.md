@@ -1,0 +1,232 @@
+# Self-Hosting Guide (Homelab / Portainer + Nginx Proxy Manager)
+
+This guide covers deploying `ita-matrix-mcp` in a Docker homelab managed by **Portainer**, fronted by **Nginx Proxy Manager (NPM)** for LAN-only access today and safe optional WAN exposure later.
+
+---
+
+## Architecture Overview
+
+```text
+MCP Client (Antigravity / Claude Code / Codex / opencode)
+   │  HTTPS (Streamable HTTP POST/GET /mcp, optional Bearer token)
+   ▼
+Nginx Proxy Manager (TLS termination, LAN Access List, long read timeout, buffering off)
+   │  Docker internal network (or loopback)
+   ▼
+ita-matrix-mcp container (:8000)
+   ├── GET  /health   (unauthenticated health probe for Docker/Portainer/Uptime Kuma)
+   └── POST/GET /mcp  (Streamable HTTP MCP endpoint; Bearer auth when MCP_AUTH_TOKEN is set)
+          │
+          ▼
+   https://alkalimatrix-pa.googleapis.com (ITA Matrix backend via curl-cffi)
+```
+
+---
+
+## 1. Deploy in Portainer
+
+### Option A: Portainer Stack (Web Editor — Easiest)
+
+1. In Portainer, open **Stacks → Add stack**.
+2. Name the stack `ita-matrix-mcp`.
+3. Paste the contents of [`docker-compose.yml`](../docker-compose.yml) into the Web Editor.
+4. **Networking choice:**
+   - **NPM on the same Docker host (recommended):** Uncomment the `networks:` blocks in `docker-compose.yml`, replace `npm_network` with your Nginx Proxy Manager Docker network name (check in Portainer → Networks), and remove the `ports:` section so port `8000` is never exposed on the host.
+   - **NPM on a different host/VM:** Keep `ports:`, and set `BIND_IP=<homelab-lan-ip>` in Portainer's Environment Variables.
+5. Add any Environment Variables you want to override (see [`.env.example`](../.env.example)).
+6. Click **Deploy the stack** and verify the container turns **healthy** (Docker checks `GET http://127.0.0.1:8000/health` every 30s).
+
+### Option B: Portainer GitOps Stack
+
+1. In Portainer, open **Stacks → Add stack → Repository**.
+2. Repository URL: `https://github.com/smartjinyu/ITA-Matrix-MCP`
+3. Reference: `refs/heads/master`
+4. Compose path: `docker-compose.yml`
+5. Configure environment variables in the Portainer UI and deploy.
+
+---
+
+## 2. Configure Nginx Proxy Manager (NPM)
+
+### A. Create a Proxy Host
+
+1. Go to **Hosts → Proxy Hosts → Add Proxy Host**.
+2. **Details tab:**
+   - **Domain Names:** e.g. `ita-mcp.home.arpa` or `ita-mcp.yourdomain.com`
+   - **Scheme:** `http`
+   - **Forward Hostname / IP:** `ita-matrix-mcp` (if sharing a Docker network) or your Docker host's LAN IP
+   - **Forward Port:** `8000`
+   - **Cache Assets:** Off
+   - **Block Common Exploits:** On
+   - **Websockets Support:** Optional (Streamable HTTP uses standard HTTP/1.1 + chunked SSE, not WebSockets)
+3. **SSL tab:**
+   - Select your wildcard or Let's Encrypt certificate.
+   - Enable **Force SSL** and **HTTP/2 Support**.
+
+### B. Required Custom Nginx Configuration (**Advanced** tab)
+
+> [!IMPORTANT]
+> Live ITA Matrix searches routinely take **15–60 seconds** (and up to ~90s for complex multi-city queries), and Streamable HTTP streams responses. Without increasing timeouts and disabling buffering, Nginx will return `504 Gateway Time-out` or stall responses.
+
+Paste this into the **Advanced → Custom Nginx Configuration** box in NPM:
+
+```nginx
+location / {
+    proxy_pass $forward_scheme://$server:$port;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection "";
+
+    # ITA Matrix searches can take 30-90+ seconds
+    proxy_connect_timeout 30s;
+    proxy_send_timeout 180s;
+    proxy_read_timeout 180s;
+
+    # Required for MCP Streamable HTTP / SSE responses
+    proxy_buffering off;
+    proxy_cache off;
+    chunked_transfer_encoding on;
+}
+```
+
+### C. Restrict to LAN-Only (Default Phase)
+
+1. In NPM, go to **Access Lists → Add Access List** (e.g. `LAN Only`).
+2. Under **Access**:
+   - `allow 192.168.0.0/16`
+   - `allow 10.0.0.0/8`
+   - `allow 172.16.0.0/12`
+   - `deny all`
+   - Enable **Satisfy Any**.
+3. Assign the `LAN Only` Access List to your `ita-matrix-mcp` Proxy Host.
+
+Verify from a LAN machine:
+
+```bash
+curl -sS https://ita-mcp.yourdomain.com/health
+```
+
+Expected response:
+
+```json
+{"status":"ok","service":"ita-matrix-mcp","version":"0.2.0","auth_enabled":false,"cache_entries":0}
+```
+
+---
+
+## 3. Hardening Checklist Before Opening to WAN
+
+If you later decide to expose the MCP server to the public internet (instead of using Tailscale/WireGuard VPN), complete **all** steps below before removing your LAN Access List:
+
+1. **Generate a strong bearer token:**
+   ```bash
+   openssl rand -hex 32
+   ```
+2. **Enable mandatory authentication in Portainer stack env vars:**
+   ```env
+   MCP_AUTH_TOKEN=<your-generated-64-char-hex-token>
+   MCP_REQUIRE_AUTH=true
+   ```
+   - `MCP_REQUIRE_AUTH=true` is a fail-closed safeguard: the container refuses to boot if the token variable is accidentally cleared.
+   - To issue separate revocable tokens per client (or rotate zero-downtime), use `MCP_AUTH_TOKENS`:
+     ```env
+     MCP_AUTH_TOKENS=antigravity:<token1>,claude:<token2>
+     ```
+3. **Restrict trusted proxy IPs:**
+   Set `MCP_FORWARDED_ALLOW_IPS` to your NPM Docker bridge subnet (e.g. `172.18.0.0/16`) instead of `*`.
+4. **Enforce TLS in NPM:**
+   Ensure **Force SSL** and **HSTS** are enabled in NPM's SSL tab. Never send Bearer tokens over plain HTTP on WAN.
+5. **Verify unauthenticated requests are rejected:**
+   ```bash
+   # /health remains 200 OK for monitoring
+   curl -i https://ita-mcp.yourdomain.com/health
+
+   # /mcp without Authorization header MUST return 401 Unauthorized
+   curl -i -X POST https://ita-mcp.yourdomain.com/mcp \
+     -H "Content-Type: application/json" \
+     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+   ```
+6. **Optional defense-in-depth:**
+   - Restrict `/health` in NPM to internal monitoring IPs if you do not want version/cache metadata visible externally:
+     ```nginx
+     location = /health {
+         allow 192.168.0.0/16;
+         allow 10.0.0.0/8;
+         allow 172.16.0.0/12;
+         deny all;
+         proxy_pass $forward_scheme://$server:$port;
+     }
+     ```
+   - Or keep the endpoint LAN-only and access remotely via Tailscale / WireGuard instead of opening port 443 to the public internet.
+
+---
+
+## 4. Connecting MCP Clients Over Streamable HTTP
+
+Replace `https://ita-mcp.yourdomain.com/mcp` with your NPM URL, and include the `Authorization` header whenever `MCP_AUTH_TOKEN` is enabled.
+
+### Claude Code
+
+```bash
+# LAN (no auth)
+claude mcp add --transport http -s user ita-matrix https://ita-mcp.yourdomain.com/mcp
+
+# With Bearer token
+claude mcp add --transport http -s user ita-matrix https://ita-mcp.yourdomain.com/mcp \
+  --header "Authorization: Bearer <your-token>"
+```
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.ita_matrix]
+url = "https://ita-mcp.yourdomain.com/mcp"
+bearer_token_env_var = "ITA_MATRIX_MCP_TOKEN"
+tool_timeout_sec = 180
+```
+
+### Antigravity / Standard MCP JSON Config
+
+```json
+{
+  "mcpServers": {
+    "ita-matrix": {
+      "serverUrl": "https://ita-mcp.yourdomain.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-token>"
+      }
+    }
+  }
+}
+```
+
+### opencode (`opencode.jsonc`)
+
+```jsonc
+{
+  "mcp": {
+    "ita-matrix": {
+      "type": "remote",
+      "url": "https://ita-mcp.yourdomain.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-token>"
+      },
+      "enabled": true,
+      "timeout": 180000
+    }
+  }
+}
+```
+
+---
+
+## 5. Updating in Portainer
+
+When a new release tag (`vX.Y.Z`) is published on GitHub, GitHub Actions builds and pushes a fresh multi-arch image (`linux/amd64`, `linux/arm64`) to `ghcr.io/smartjinyu/ita-matrix-mcp:latest` and `:X.Y.Z`.
+
+In Portainer:
+1. Open your `ita-matrix-mcp` container or stack.
+2. Click **Pull and redeploy** (or pin a specific version tag like `ghcr.io/smartjinyu/ita-matrix-mcp:0.2.0` in `docker-compose.yml`).

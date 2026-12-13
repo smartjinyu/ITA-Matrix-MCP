@@ -1,147 +1,92 @@
 # ITA Matrix MCP
 
-A FastMCP server for the ITA Matrix by Google web API.
+A self-hostable FastMCP server for the ITA Matrix by Google web API.
 
-This project exposes ITA Matrix search, result-view, booking-detail, and fare-rule
-workflows as Model Context Protocol tools. It was built by inspecting the live
-ITA Matrix web app bundle and network traffic. Research notes are maintained in
-[docs/ita-matrix-api.md](docs/ita-matrix-api.md).
+This project exposes ITA Matrix flight search, fuzzy calendar search, result views, booking details (RBDs, fare basis, aircraft), and full ATPCO fare rules as Model Context Protocol (MCP) tools. Research notes on the underlying API are maintained in [docs/ita-matrix-api.md](docs/ita-matrix-api.md).
 
-## Prerequisites
+## Highlights
 
-- `uv`, including the `uvx` shortcut
-- Python `>=3.13`; `uv` can manage and download Python when allowed
-- An MCP-capable client, such as Codex, Claude Code, or opencode
+- **Lean 11-tool MCP surface** (~75% smaller prompt schema overhead compared to raw helper wrappers)
+- **Server-side `search_id` session cache** (bounded TTL/LRU) so follow-ups (calendar drill-down, pagination/sorting, booking details, fare rules) only pass `search_id` + `option_index`/`solution_id`
+- **Resilient HTTP client** with thread-local `curl-cffi` session pooling, automatic retries on transient HTTP 429/5xx and Matrix availability errors, and `ITA_MATRIX_API_KEY` env override with live Alkali JS bundle key auto-discovery
+- **Self-hosting ready** with Streamable HTTP (`/mcp`), SSE, and `stdio` transports, optional Bearer token authentication (`MCP_AUTH_TOKEN` / `MCP_AUTH_TOKENS` + fail-closed `MCP_REQUIRE_AUTH`), unauthenticated `/health` probe, multi-stage non-root `Dockerfile`, and Portainer-ready `docker-compose.yml`
 
-## Quick Smoke Test
+## Self-Hosting (Docker / Portainer + Nginx Proxy Manager)
 
-Run the server directly from GitHub:
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry on every release:
 
 ```bash
-uvx --from git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git ita-matrix-mcp
+docker pull ghcr.io/smartjinyu/ita-matrix-mcp:latest
 ```
 
-The server uses stdio by default. When started by an MCP client, the client owns
-the process and communicates with it over stdin/stdout.
-
-For local development from a clone:
+Quick local Docker run:
 
 ```bash
-uv run ita-matrix-mcp
+docker compose up -d
+curl -sS http://127.0.0.1:8000/health
 ```
 
-## Install In Codex
+For full **Portainer stack**, **Nginx Proxy Manager** (custom timeouts/buffering, LAN Access List, and WAN Bearer-auth hardening), and remote MCP client configuration, see **[docs/self-hosting.md](docs/self-hosting.md)**.
 
-Use the Codex MCP CLI:
+## Local / Stdio Usage
+
+### Prerequisites
+
+- `uv` (including `uvx`)
+- Python `>=3.13` (`uv` can download it automatically)
+
+### Run via `uvx` (stdio)
 
 ```bash
-codex mcp add ita-matrix -- uvx --from git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git ita-matrix-mcp
+uvx --from git+https://github.com/smartjinyu/ITA-Matrix-MCP.git ita-matrix-mcp
 ```
 
-In the Codex TUI, run `/mcp` to confirm that `ita-matrix` is active.
-
-Equivalent `~/.codex/config.toml` configuration:
-
-```toml
-[mcp_servers.ita_matrix]
-command = "uvx"
-args = ["--from", "git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git", "ita-matrix-mcp"]
-startup_timeout_sec = 30
-tool_timeout_sec = 180
-```
-
-Codex also supports project-scoped `.codex/config.toml` files for trusted
-projects if you want this server available only in one repository.
-
-## Install In Claude Code
-
-Add the stdio server to your user-level Claude Code MCP configuration:
+### Run via Streamable HTTP locally
 
 ```bash
-claude mcp add -s user ita-matrix -- uvx --from git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git ita-matrix-mcp
-claude mcp list
+uv run ita-matrix-mcp --transport http --host 127.0.0.1 --port 8000
 ```
 
-Scope options:
+### Local Stdio Client Configs
 
-- `-s user`: available globally for your user
-- `-s local`: project-local configuration
-- `-s project`: shared project configuration
+**Claude Code:**
 
-Inside Claude Code, use `/mcp` to inspect configured MCP servers and their
-connection status.
-
-## Install In opencode
-
-Add the server to `opencode.jsonc`:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "ita-matrix": {
-      "type": "local",
-      "command": [
-        "uvx",
-        "--from",
-        "git+https://github.com/Sakura-Byte/ITA-Matrix-MCP.git",
-        "ita-matrix-mcp"
-      ],
-      "enabled": true,
-      "timeout": 30000
-    }
-  }
-}
+```bash
+claude mcp add -s user ita-matrix -- uvx --from git+https://github.com/smartjinyu/ITA-Matrix-MCP.git ita-matrix-mcp
 ```
 
-Restart opencode after changing the config so it can start the MCP server and
-fetch the tool list.
+**Codex:**
 
-## Tool Coverage
+```bash
+codex mcp add ita-matrix -- uvx --from git+https://github.com/smartjinyu/ITA-Matrix-MCP.git ita-matrix-mcp
+```
 
-Search workflows:
+## MCP Tools
 
-- Exact-date one-way, round-trip, and multi-city searches
-- Fuzzy calendar searches for one-way and round-trip trips
-- Calendar follow-up searches after selecting a priced date or duration option
-- Raw `/v1/search` requests for advanced or newly discovered Matrix fields
+| Tool | Purpose |
+| :--- | :--- |
+| `ita_matrix_search_flights` | Exact-date one-way, round-trip, or multi-city search (supports `routeLanguage`, `commandLine`, filters, cabins, pax). Returns `search_id` + compact `options`. |
+| `ita_matrix_search_calendar` | Native fuzzy calendar search (`round-trip` or `one-way`) across a date window. Returns `search_id` + priced date/duration `options`. |
+| `ita_matrix_calendar_followup` | Drill into a calendar `search_id` by `option_index` or date/stay duration. Returns a new exact `search_id` + flight `options`. |
+| `ita_matrix_get_result_view` | Paginate, sort, filter, or switch view (`wholeTrip`, `bySlice`, `timebar`, `bySliceComplete`) on a cached `search_id`. |
+| `ita_matrix_get_booking_details` | Full itinerary breakdown (segments, flight numbers, aircraft, booking codes/RBDs, fare basis, taxes, `fareRuleKeys`) for `search_id` + `option_index`/`solution_id`. |
+| `ita_matrix_get_fare_rules` | Readable ATPCO fare rules text for one `fare_keys` (e.g. `0/0`) or all fares in a cached solution. |
+| `ita_matrix_lookup_location` | Exact airport/city code lookup (`exact=True`) or partial-name autocomplete (`exact=False`). |
+| `ita_matrix_find_airports_near_coords` | Find airports within a radius of latitude/longitude coordinates. |
+| `ita_matrix_list_currencies` | List currencies supported by ITA Matrix. |
+| `ita_matrix_api_metadata` | Return discovered cabins, sort keys, time presets, stop limits, and summarizer sets. |
+| `ita_matrix_raw_request` | Escape hatch for calling relative ITA Matrix API paths (`/v1/search`, `/v1/summarize`, etc.) directly. |
 
-Search construction helpers:
+## Environment Variables
 
-- Passenger counts, pages, sort keys, cabin and availability options
-- Exact-date slices, date flexibility, preferred time windows, routing code, and extension code
-- Top-level and per-slice filters for carriers, stops, time windows, price, warnings, airports, and duration
-
-Result and detail workflows:
-
-- Whole-trip solution extraction
-- By-slice result views and selectable slice options
-- Timebar result views
-- Slice-selection completion
-- Booking details, booking-code summaries, fare-rule keys, and full fare-rule text
-- Raw `/v1/summarize` requests
-
-Metadata and location tools:
-
-- API metadata and local research notes
-- Currency listing
-- Exact airport/city/multi-airport code lookup
-- Location autocomplete
-- Nearby-airport geosearch by coordinates
-- Direct raw requests to discovered Matrix API paths
-
-## Example Prompts
-
-After installing the MCP server in your client, try:
-
-- "Search ITA Matrix for LAX to JFK on 2026-09-10, one passenger, nonstop if possible."
-- "Find the cheapest round-trip calendar options from SFO to HND in October 2026 for 7 to 10 nights."
-- "Get booking details and fare rules for the first returned solution."
+See [.env.example](.env.example) for the complete list of supported environment variables (`MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_PATH`, `MCP_STATELESS_HTTP`, `MCP_AUTH_TOKEN`, `MCP_AUTH_TOKENS`, `MCP_REQUIRE_AUTH`, `MCP_TRUST_PROXY_HEADERS`, `MCP_FORWARDED_ALLOW_IPS`, `ITA_MATRIX_TIMEOUT_SECONDS`, `ITA_MATRIX_CACHE_TTL_SECONDS`, `ITA_MATRIX_API_KEY`, etc.).
 
 ## Development Checks
 
 ```bash
-uv run python -m unittest discover -s tests
+uv sync --group dev
+uv run ruff check src tests scripts
+uv run python -m unittest discover -s tests -v
 uv run python scripts/smoke_test.py
 ```
 

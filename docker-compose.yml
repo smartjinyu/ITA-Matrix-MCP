@@ -1,0 +1,68 @@
+services:
+  ita-matrix-mcp:
+    # Prebuilt multi-arch image from GitHub Container Registry (linux/amd64, linux/arm64).
+    # For local builds, comment out `image:` and uncomment `build: .`.
+    image: ghcr.io/smartjinyu/ita-matrix-mcp:latest
+    # build: .
+    container_name: ita-matrix-mcp
+    restart: unless-stopped
+    init: true
+
+    # Security hardening
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    environment:
+      # MCP HTTP server settings
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8000
+      MCP_PATH: /mcp
+      MCP_STATELESS_HTTP: "true"
+      MCP_LOG_LEVEL: ${MCP_LOG_LEVEL:-INFO}
+
+      # Reverse proxy settings (Nginx Proxy Manager)
+      MCP_TRUST_PROXY_HEADERS: "true"
+      MCP_FORWARDED_ALLOW_IPS: ${MCP_FORWARDED_ALLOW_IPS:-*}
+      MCP_TIMEOUT_KEEP_ALIVE: ${MCP_TIMEOUT_KEEP_ALIVE:-65}
+
+      # Authentication (optional on LAN-only behind NPM Access List; REQUIRED before exposing to WAN!)
+      # Generate a token with: openssl rand -hex 32
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      # Optional comma-separated tokens for rotation or per-client labels (e.g. "antigravity:tok1,claude:tok2")
+      MCP_AUTH_TOKENS: ${MCP_AUTH_TOKENS:-}
+      # Set to "true" when exposing to WAN so the container refuses to start if no token is configured.
+      MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
+
+      # ITA Matrix client & session cache tuning
+      ITA_MATRIX_TIMEOUT_SECONDS: ${ITA_MATRIX_TIMEOUT_SECONDS:-90}
+      ITA_MATRIX_MAX_RETRIES: ${ITA_MATRIX_MAX_RETRIES:-2}
+      ITA_MATRIX_AUTO_DISCOVER_KEY: ${ITA_MATRIX_AUTO_DISCOVER_KEY:-true}
+      ITA_MATRIX_CACHE_MAX_ENTRIES: ${ITA_MATRIX_CACHE_MAX_ENTRIES:-256}
+      ITA_MATRIX_CACHE_TTL_SECONDS: ${ITA_MATRIX_CACHE_TTL_SECONDS:-1800}
+
+    # Option A (default): Bind only to host loopback (or set BIND_IP to your LAN IP if NPM is on another host).
+    # If Nginx Proxy Manager runs in Docker on the same host, prefer Option B below and remove `ports:`.
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${HOST_PORT:-8000}:8000"
+
+    # Option B (recommended for Portainer + NPM on the same Docker host):
+    # Uncomment `networks:` here and at the bottom, replace `npm_network` with your NPM Docker network name,
+    # remove `ports:` above, and point NPM Forward Hostname to `ita-matrix-mcp` port `8000`.
+    # networks:
+    #   - npm_network
+
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+# networks:
+#   npm_network:
+#     external: true
