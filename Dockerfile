@@ -17,6 +17,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY README.md ./
 COPY src ./src
 COPY docs ./docs
+COPY skills ./skills
 RUN uv sync --frozen --no-dev --no-editable
 
 
@@ -36,6 +37,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 COPY --from=builder --chown=appuser:appuser /app/docs /app/docs
+COPY --from=builder --chown=appuser:appuser /app/skills /app/skills
 
 ARG BUILD_VERSION=""
 

@@ -297,6 +297,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(follow_req["inputs"]["slices"][1]["routeLanguage"], "AS+")
         self.assertEqual(follow_req["inputs"]["slices"][1]["commandLine"], "-overnight")
 
+    async def test_playbook_resource_exposes_skill(self) -> None:
+        async with Client(mcp) as client:
+            contents = await client.read_resource("ita-matrix://playbook")
+
+        text = "\n".join(getattr(item, "text", "") for item in contents)
+        self.assertIn("ITA Matrix MCP Playbook", text)
+        self.assertIn("ALLIANCE oneworld star-alliance", text)
+
     async def test_raw_request_rejects_full_urls(self) -> None:
         server = create_server(client=MagicMock(), search_cache=SearchCache())
         async with Client(server) as client:

@@ -273,6 +273,18 @@ def _find_docs_path() -> Path | None:
     return None
 
 
+def _find_skill_path() -> Path | None:
+    candidates = [
+        Path(__file__).resolve().parents[2] / "skills" / "ita-matrix" / "SKILL.md",
+        Path.cwd() / "skills" / "ita-matrix" / "SKILL.md",
+        Path("/app/skills/ita-matrix/SKILL.md"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
 def create_server(
     *,
     client: ItaMatrixClient | None = None,
@@ -344,6 +356,18 @@ def create_server(
         if docs_path is None:
             return "No API research notes found."
         return docs_path.read_text(encoding="utf-8")
+
+    @server.resource(
+        "ita-matrix://playbook",
+        annotations={"readOnlyHint": True, "idempotentHint": True},
+    )
+    def ita_matrix_playbook() -> str:
+        """Return the ITA Matrix MCP execution playbook and live-verified QPX syntax reference."""
+
+        skill_path = _find_skill_path()
+        if skill_path is None:
+            return "No ITA Matrix playbook found."
+        return skill_path.read_text(encoding="utf-8")
 
     @server.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False})
     def ita_matrix_api_metadata() -> JsonObject:

@@ -77,6 +77,12 @@ codex mcp add ita-matrix -- uvx --from git+https://github.com/smartjinyu/ITA-Mat
 | `ita_matrix_api_metadata` | Return discovered cabins, sort keys, time presets, stop limits, and summarizer sets. |
 | `ita_matrix_raw_request` | Escape hatch for calling relative ITA Matrix API paths (`/v1/search`, `/v1/summarize`, etc.) directly. |
 
+## Agent Skill & Playbook
+
+An optional agent skill with an execution playbook and live-verified QPX `routeLanguage` / `commandLine` syntax is included at [skills/ita-matrix/SKILL.md](skills/ita-matrix/SKILL.md) (and exposed on-demand as the read-only MCP resource `ita-matrix://playbook`).
+
+You can install or symlink `skills/ita-matrix/` into your agent's skills directory (for example `~/.agents/skills/ita-matrix`, `~/.claude/skills/ita-matrix`, or `~/.gemini/config/skills/ita-matrix`).
+
 ## Environment Variables
 
 See [.env.example](.env.example) for the complete list of supported environment variables (`MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_PATH`, `MCP_STATELESS_HTTP`, `MCP_AUTH_TOKENS`, `MCP_REQUIRE_AUTH`, `MCP_TRUST_PROXY_HEADERS`, `MCP_FORWARDED_ALLOW_IPS`, `ITA_MATRIX_TIMEOUT_SECONDS`, `ITA_MATRIX_CACHE_TTL_SECONDS`, `ITA_MATRIX_API_KEY`, etc.).
