@@ -1,7 +1,7 @@
 [project]
 name = "ita-matrix-mcp"
-version = "0.1.0"
-description = "A FastMCP server for ITA Matrix by Google"
+version = "0.2.0"
+description = "A self-hostable FastMCP server for ITA Matrix by Google"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -10,8 +10,26 @@ dependencies = [
     "pydantic>=2.13.4",
 ]
 
+[project.urls]
+Homepage = "https://github.com/smartjinyu/ITA-Matrix-MCP"
+Repository = "https://github.com/smartjinyu/ITA-Matrix-MCP"
+Issues = "https://github.com/smartjinyu/ITA-Matrix-MCP/issues"
+
 [project.scripts]
 ita-matrix-mcp = "ita_matrix_mcp.server:main"
 
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "ruff>=0.11.0",
+]
+
 [tool.uv]
 package = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

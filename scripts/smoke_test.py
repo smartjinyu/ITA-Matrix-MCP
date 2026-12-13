@@ -18,11 +18,11 @@ from ita_matrix_mcp.builders import (
     build_round_trip_exact_request,
     build_slice_filter,
     build_slice_selection_complete_request,
-    build_timebar_view_request,
     build_time_ranges,
+    build_timebar_view_request,
     build_top_level_filter,
-    extract_calendar_options,
     extract_booking_details_summary,
+    extract_calendar_options,
     extract_fare_rule_keys,
     extract_fare_rules_text,
     extract_slice_solution_options,
@@ -104,7 +104,10 @@ def main() -> None:
         page={"current": 1, "size": 3},
     )
     selected_slice = client.summarize(selected_slice_request)
-    print("selected-slice rows:", [len(item.get("solutions", [])) for item in selected_slice.get("solutionListSlice", [])])
+    print(
+        "selected-slice rows:",
+        [len(item.get("solutions", [])) for item in selected_slice.get("solutionListSlice", [])],
+    )
 
     complete_request = build_slice_selection_complete_request(
         base_search_request=exact_request,
