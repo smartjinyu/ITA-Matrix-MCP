@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import re
 import threading
 import time
@@ -342,7 +343,39 @@ class ItaMatrixClient:
                 return True
             return False
 
+    @staticmethod
+    def _is_search_request(method: str, path: str) -> bool:
+        if method.strip().upper() != "POST":
+            return False
+        raw_path = urlsplit(path.strip()).path
+        if not raw_path.startswith("/"):
+            raw_path = f"/{raw_path}"
+        normalized = posixpath.normpath(raw_path).rstrip("/")
+        return normalized == "/v1/search"
+
     def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query_params: JsonObject | None = None,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        is_search: bool = False,
+    ) -> Any:
+        throttle_search = is_search or self._is_search_request(method, path)
+        gate = self._search_semaphore if (throttle_search and self._search_semaphore is not None) else nullcontext()
+        with gate:
+            return self._dispatch_request(
+                method,
+                path,
+                query_params=query_params,
+                body=body,
+                headers=headers,
+                is_search=throttle_search,
+            )
+
+    def _dispatch_request(
         self,
         method: str,
         path: str,
@@ -424,10 +457,11 @@ class ItaMatrixClient:
 
             payload = self._decode_response(response)
 
+            if response.status_code in TRANSIENT_HTTP_STATUS_CODES:
+                self._mark_route_unhealthy(route)
+
             if attempt < self.max_retries and self._is_transient_response(response.status_code, payload):
                 failed_routes.add(route)
-                if response.status_code in TRANSIENT_HTTP_STATUS_CODES:
-                    self._mark_route_unhealthy(route)
                 logger.warning(
                     "Transient ITA Matrix response on %s %s via %s (HTTP %s, attempt %d/%d); retrying.",
                     method.upper(),
@@ -571,9 +605,7 @@ class ItaMatrixClient:
         )
 
     def search(self, request_body: JsonObject) -> Any:
-        gate = self._search_semaphore if self._search_semaphore is not None else nullcontext()
-        with gate:
-            return self.request("POST", "/v1/search", body=strip_none(request_body), is_search=True)
+        return self.request("POST", "/v1/search", body=strip_none(request_body), is_search=True)
 
     def summarize(self, request_body: JsonObject) -> Any:
         return self.request("POST", "/v1/summarize", body=strip_none(request_body))

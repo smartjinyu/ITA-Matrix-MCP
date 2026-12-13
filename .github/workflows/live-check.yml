@@ -37,34 +37,40 @@ jobs:
           from ita_matrix_mcp.client import ItaMatrixClient
           from ita_matrix_mcp.constants import API_KEY
 
-          client = ItaMatrixClient()
+          discovery_client = ItaMatrixClient(auto_discover_key=False)
+          discovered_client = None
           try:
-              discovered = client.discover_api_key()
+              discovered = discovery_client.discover_api_key()
               if not discovered or not discovered.startswith("AIza"):
                   print("ERROR: Failed to discover a valid AIza... key from matrix.itasoftware.com", file=sys.stderr)
                   sys.exit(1)
 
               if discovered != API_KEY:
                   print(
-                      f"::warning::Live Matrix Alkali JS bundle key differs from constants.API_KEY "
-                      f"(auto-discovery works, consider updating default key)."
+                      "::warning::Live Matrix Alkali JS bundle key differs from constants.API_KEY "
+                      "(auto-discovery works, consider updating default key)."
                   )
               else:
                   print("Live Alkali JS key matches default constants.API_KEY.")
 
-              loc = client.get_location_code("airportOrMultiAirportCity", "LAX")
+              # Explicitly validate the discovered key with auto-refresh disabled
+              discovered_client = ItaMatrixClient(api_key=discovered, auto_discover_key=False)
+
+              loc = discovered_client.get_location_code("airportOrMultiAirportCity", "LAX")
               code = loc.get("code")
               if code != "LAX":
                   print(f"ERROR: Expected LAX location code, got {loc!r}", file=sys.stderr)
                   sys.exit(1)
               print(f"Location lookup OK: {code} ({loc.get('name') or loc.get('displayName')})")
 
-              cur = client.list_currencies(page_size=5)
+              cur = discovered_client.list_currencies(page_size=5)
               currencies = cur.get("currencies") or []
               if not currencies:
                   print(f"ERROR: Expected non-empty currencies list, got {cur!r}", file=sys.stderr)
                   sys.exit(1)
               print(f"Currencies lookup OK: returned {len(currencies)} currencies")
           finally:
-              client.close()
+              discovery_client.close()
+              if discovered_client is not None:
+                  discovered_client.close()
           PY

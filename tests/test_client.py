@@ -264,6 +264,88 @@ class ClientTests(unittest.TestCase):
         self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.045)
         self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.045)
 
+    def test_raw_request_post_search_enforces_concurrency_and_interval_throttle(self) -> None:
+        client = ItaMatrixClient(
+            max_concurrent_searches=1,
+            min_search_interval_seconds=0.05,
+            max_retries=0,
+        )
+        active = 0
+        max_active = 0
+        timestamps: list[float] = []
+        state_lock = threading.Lock()
+
+        def slow_send(method, url, *, params, json, headers, timeout, proxy_url=None):
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+                timestamps.append(time.monotonic())
+            time.sleep(0.03)
+            with state_lock:
+                active -= 1
+            return FakeResponse(200, {"solutionSet": "ok"})
+
+        paths = ["/v1/search", "v1/search/", "/v1/search?alt=json"]
+        with patch.object(ItaMatrixClient, "_send_http_request", side_effect=slow_send):
+            threads = [
+                threading.Thread(
+                    target=client.request,
+                    args=("post", p),
+                    kwargs={"body": {"name": "specificDatesSlice"}},
+                )
+                for p in paths
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(len(timestamps), 3)
+        self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.045)
+        self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.045)
+
+    def test_http_cooldown_applied_when_retries_exhausted(self) -> None:
+        for status_code in (429, 503):
+            with self.subTest(status_code=status_code):
+                client = ItaMatrixClient(
+                    http_proxies=("http://proxy1:8080",),
+                    proxy_include_direct=True,
+                    max_retries=0,
+                    retry_backoff_seconds=0,
+                    proxy_cooldown_seconds=60.0,
+                )
+                seen_routes: list[str | None] = []
+
+                def fake_send(
+                    method,
+                    url,
+                    *,
+                    params,
+                    json,
+                    headers,
+                    timeout,
+                    proxy_url=None,
+                    code=status_code,
+                    routes=seen_routes,
+                ):
+                    routes.append(proxy_url)
+                    if proxy_url is None:
+                        return FakeResponse(code, {"error": {"message": "Temporarily unavailable"}})
+                    return FakeResponse(200, {"ok": True})
+
+                with patch.object(ItaMatrixClient, "_send_http_request", side_effect=fake_send):
+                    with self.assertRaises(ItaMatrixApiError) as ctx:
+                        client.request("GET", "/v1/currencies")
+                    self.assertEqual(ctx.exception.status_code, status_code)
+
+                    # Subsequent calls must skip the cooled-down direct route even though max_retries=0.
+                    self.assertEqual(client.request("GET", "/v1/currencies"), {"ok": True})
+                    self.assertEqual(client.request("GET", "/v1/currencies"), {"ok": True})
+
+                self.assertEqual(seen_routes, [None, "http://proxy1:8080", "http://proxy1:8080"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,14 @@
 import json
+import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 from fastmcp import Client
 
 from ita_matrix_mcp import __version__
 from ita_matrix_mcp.cache import SearchCache, TTLCache
+from ita_matrix_mcp.client import ItaMatrixClient
 from ita_matrix_mcp.server import create_server, mcp
 
 
@@ -226,6 +228,174 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertFalse(res.data["ok"])
         self.assertIn("relative", res.data["error"])
+
+    async def test_raw_request_search_enforces_client_throttling(self) -> None:
+        api_client = ItaMatrixClient(
+            max_concurrent_searches=1,
+            min_search_interval_seconds=0.05,
+            max_retries=0,
+        )
+        timestamps: list[float] = []
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            text = ""
+
+            def json(self):
+                return {"solutionSet": "raw-ok"}
+
+        def fake_send(*args, **kwargs):
+            timestamps.append(time.monotonic())
+            return _FakeResp()
+
+        server = create_server(client=api_client, search_cache=SearchCache())
+        with patch.object(ItaMatrixClient, "_send_http_request", side_effect=fake_send):
+            async with Client(server) as client:
+                r1 = await client.call_tool(
+                    "ita_matrix_raw_request",
+                    {"method": "POST", "path": "/v1/search", "body": {"name": "specificDatesSlice"}},
+                )
+                r2 = await client.call_tool(
+                    "ita_matrix_raw_request",
+                    {"method": "POST", "path": "/v1/search", "body": {"name": "specificDatesSlice"}},
+                )
+
+        self.assertTrue(r1.data["ok"])
+        self.assertTrue(r2.data["ok"])
+        self.assertEqual(len(timestamps), 2)
+        self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.045)
+
+    async def test_calendar_followup_rejects_non_calendar_search_id(self) -> None:
+        fake_client = MagicMock()
+        fake_client.search.return_value = {
+            "session": "exact-sess",
+            "solutionSet": "exact-set",
+            "solutionList": {"solutions": [{"id": "sol-001", "displayTotal": "USD250.00"}]},
+        }
+
+        server = create_server(client=fake_client, search_cache=SearchCache())
+        async with Client(server) as client:
+            exact_res = await client.call_tool(
+                "ita_matrix_search_flights",
+                {"slices": [{"origin": "LAX", "destination": "JFK", "date": "2027-03-10"}]},
+            )
+            self.assertTrue(exact_res.data["ok"])
+            exact_id = exact_res.data["search_id"]
+
+            follow_res = await client.call_tool(
+                "ita_matrix_calendar_followup",
+                {"search_id": exact_id, "option_index": 0},
+            )
+
+        self.assertFalse(follow_res.data["ok"])
+        self.assertIn("calendar", follow_res.data["error"])
+        self.assertIsNone(follow_res.data["status_code"])
+        self.assertIsNone(follow_res.data["payload"])
+        self.assertEqual(fake_client.search.call_count, 1)
+
+    async def test_result_view_preserves_omitted_pagination_fields(self) -> None:
+        fake_client = MagicMock()
+        fake_client.search.return_value = {
+            "session": "sess-page",
+            "solutionSet": "set-page",
+            "solutionList": {"solutions": [{"id": "sol-1", "displayTotal": "USD100.00"}]},
+        }
+        fake_client.summarize.side_effect = [
+            {
+                "session": "sess-page",
+                "solutionSet": "set-page",
+                "solutionList": {"solutions": [{"id": "sol-6", "displayTotal": "USD150.00"}]},
+            },
+            {
+                "session": "sess-page",
+                "solutionSet": "set-page",
+                "solutionList": {"solutions": [{"id": "sol-11", "displayTotal": "USD180.00"}]},
+            },
+        ]
+
+        server = create_server(client=fake_client, search_cache=SearchCache())
+        async with Client(server) as client:
+            search_res = await client.call_tool(
+                "ita_matrix_search_flights",
+                {
+                    "slices": [{"origin": "LAX", "destination": "JFK", "date": "2027-03-10"}],
+                    "page_size": 5,
+                },
+            )
+            search_id = search_res.data["search_id"]
+
+            page2_res = await client.call_tool(
+                "ita_matrix_get_result_view",
+                {"search_id": search_id, "page": 2},
+            )
+            self.assertTrue(page2_res.data["ok"])
+
+            resize_res = await client.call_tool(
+                "ita_matrix_get_result_view",
+                {"search_id": page2_res.data["search_id"], "page_size": 10},
+            )
+            self.assertTrue(resize_res.data["ok"])
+
+        first_summarize_req = fake_client.summarize.call_args_list[0].args[0]
+        second_summarize_req = fake_client.summarize.call_args_list[1].args[0]
+        self.assertEqual(first_summarize_req["inputs"]["page"], {"current": 2, "size": 5})
+        self.assertEqual(second_summarize_req["inputs"]["page"], {"current": 2, "size": 10})
+
+    async def test_result_view_alternate_views_do_not_inherit_parent_options(self) -> None:
+        fake_client = MagicMock()
+        fake_client.search.return_value = {
+            "session": "sess-alt",
+            "solutionSet": "set-alt",
+            "solutionList": {"solutions": [{"id": "sol-parent", "displayTotal": "USD300.00"}]},
+        }
+        fake_client.summarize.side_effect = [
+            {
+                "session": "sess-alt",
+                "solutionSet": "set-alt",
+                "timeline": [{"carrier": "AA", "flights": []}],
+            },
+            {
+                "session": "sess-alt",
+                "solutionSet": "set-alt",
+                "sliceSelectionsComplete": {"slices": [{"origin": "LAX", "destination": "JFK"}]},
+            },
+        ]
+
+        server = create_server(client=fake_client, search_cache=SearchCache())
+        async with Client(server) as client:
+            search_res = await client.call_tool(
+                "ita_matrix_search_flights",
+                {"slices": [{"origin": "LAX", "destination": "JFK", "date": "2027-03-10"}]},
+            )
+            parent_id = search_res.data["search_id"]
+
+            timebar_res = await client.call_tool(
+                "ita_matrix_get_result_view",
+                {"search_id": parent_id, "summarizer_set": "timebar"},
+            )
+            self.assertTrue(timebar_res.data["ok"])
+            self.assertEqual(timebar_res.data["options"], [])
+            self.assertIn("raw", timebar_res.data)
+
+            # Booking lookup by option_index on timebar view must not silently resolve parent option
+            booking_res = await client.call_tool(
+                "ita_matrix_get_booking_details",
+                {"search_id": timebar_res.data["search_id"], "option_index": 0},
+            )
+            self.assertFalse(booking_res.data["ok"])
+
+            complete_res = await client.call_tool(
+                "ita_matrix_get_result_view",
+                {
+                    "search_id": parent_id,
+                    "summarizer_set": "bySliceComplete",
+                    "option_index": 0,
+                },
+            )
+            self.assertTrue(complete_res.data["ok"])
+            self.assertEqual(complete_res.data["options"], [])
+            self.assertIn("raw", complete_res.data)
 
     def test_require_auth_fails_closed_without_tokens(self) -> None:
         with self.assertRaises(RuntimeError):

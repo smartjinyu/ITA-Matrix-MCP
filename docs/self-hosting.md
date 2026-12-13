@@ -68,28 +68,21 @@ ita-matrix-mcp container (:8000)
 > [!IMPORTANT]
 > Live ITA Matrix searches routinely take **15–60 seconds** (and up to ~90s for complex multi-city queries), and Streamable HTTP streams responses. Without increasing timeouts and disabling buffering, Nginx will return `504 Gateway Time-out` or stall responses.
 
-Paste this into the **Advanced → Custom Nginx Configuration** box in NPM:
+Paste this into the **Advanced → Custom Nginx Configuration** box in NPM (keep these directives at `server` scope and do **not** define a `location /` block, which would suppress NPM's generated `location /` and bypass its Access Lists):
 
 ```nginx
-location / {
-    proxy_pass $forward_scheme://$server:$port;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header Connection "";
+# Keep at server scope (do NOT wrap in `location /`) so NPM retains
+# its generated `location /` block, including Access Lists and proxy headers.
 
-    # ITA Matrix searches can take 30-90+ seconds
-    proxy_connect_timeout 30s;
-    proxy_send_timeout 180s;
-    proxy_read_timeout 180s;
+# ITA Matrix searches can take 30-90+ seconds
+proxy_connect_timeout 30s;
+proxy_send_timeout 180s;
+proxy_read_timeout 180s;
 
-    # Required for MCP Streamable HTTP / SSE responses
-    proxy_buffering off;
-    proxy_cache off;
-    chunked_transfer_encoding on;
-}
+# Required for MCP Streamable HTTP / SSE responses
+proxy_buffering off;
+proxy_cache off;
+chunked_transfer_encoding on;
 ```
 
 ### C. Restrict to LAN-Only (Default Phase)

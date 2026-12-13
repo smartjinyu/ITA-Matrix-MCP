@@ -258,8 +258,10 @@ def _resolve_solution_id(
             return solution_id.split("/", 1)[1], None
         return solution_id, None
     if option_index is not None:
+        if not entry.options:
+            return None, "Cached search contains no selectable options; provide solution_id or run a solution-list view"
         if option_index < 0 or option_index >= len(entry.options):
-            return None, f"option_index {option_index} is out of range (0..{max(len(entry.options) - 1, 0)})"
+            return None, f"option_index {option_index} is out of range (0..{len(entry.options) - 1})"
         resolved = entry.options[option_index].get("id")
         if not resolved:
             return None, f"Option at index {option_index} does not contain a solution id"
@@ -604,6 +606,17 @@ def create_server(
                 "status_code": None,
                 "payload": None,
             }
+        if entry.kind != "calendar":
+            _log_tool_call("ita_matrix_calendar_followup", started_at, ok=False)
+            return {
+                "ok": False,
+                "error": (
+                    f"Cached search {search_id!r} has kind {entry.kind!r}, not 'calendar'. "
+                    "Pass a search_id returned by ita_matrix_search_calendar."
+                ),
+                "status_code": None,
+                "payload": None,
+            }
         if not entry.session:
             _log_tool_call("ita_matrix_calendar_followup", started_at, ok=False)
             return {
@@ -739,13 +752,20 @@ def create_server(
                 return {"ok": False, "error": err, "status_code": None, "payload": None}
             resolved_solution = f"{entry.solution_set}/{resolved_id}"
 
-        page_obj = (
-            build_page(current=page or 1, size=page_size or 25)
-            if (page is not None or page_size is not None)
-            else None
-        )
+        cached_page = entry.request.get("inputs", {}).get("page")
+        cached_page_dict = cached_page if isinstance(cached_page, dict) else {}
 
         try:
+            if page is not None or page_size is not None:
+                cached_current = cached_page_dict.get("current")
+                cached_size = cached_page_dict.get("size")
+                resolved_page = page if page is not None else (cached_current if cached_current is not None else 1)
+                default_page_size = cached_size if cached_size is not None else 25
+                resolved_page_size = page_size if page_size is not None else default_page_size
+                page_obj = build_page(current=resolved_page, size=resolved_page_size)
+            else:
+                page_obj = None
+
             if summarizer_set == "timebar":
                 request = build_timebar_view_request(
                     base_search_request=entry.request,
@@ -776,12 +796,12 @@ def create_server(
             _log_tool_call("ita_matrix_get_result_view", started_at, ok=False)
             return {"ok": False, "error": str(exc), "status_code": None, "payload": None}
 
-        if summarizer_set == "bySlice":
+        if summarizer_set == "bySlice" or "solutionListSlice" in response:
             options = extract_slice_solution_options(response)
         elif "solutionList" in response:
             options = extract_solution_options(response)
         else:
-            options = entry.options
+            options = []
 
         metadata = extract_result_metadata(response)
         new_entry = cache.store(

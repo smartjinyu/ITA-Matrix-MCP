@@ -40,6 +40,7 @@ services:
       MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
 
       # ITA Matrix client, throttling, proxy balancing & cache tuning
+      ITA_MATRIX_API_KEY: ${ITA_MATRIX_API_KEY:-}
       ITA_MATRIX_TIMEOUT_SECONDS: ${ITA_MATRIX_TIMEOUT_SECONDS:-90}
       ITA_MATRIX_MAX_RETRIES: ${ITA_MATRIX_MAX_RETRIES:-2}
       ITA_MATRIX_AUTO_DISCOVER_KEY: ${ITA_MATRIX_AUTO_DISCOVER_KEY:-true}
