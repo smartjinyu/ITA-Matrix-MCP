@@ -4,8 +4,8 @@ from ita_matrix_mcp.builders import (
     build_all_fare_rules_requests,
     build_booking_details_request,
     build_by_slice_view_request,
-    build_calendar_followup_request_from_option,
     build_calendar_followup_request,
+    build_calendar_followup_request_from_option,
     build_calendar_search_request,
     build_date_modifier,
     build_exact_search_request,
@@ -21,11 +21,11 @@ from ita_matrix_mcp.builders import (
     build_slice_selection_complete_request,
     build_sort,
     build_summarize_request,
-    build_timebar_view_request,
     build_time_ranges,
+    build_timebar_view_request,
     build_top_level_filter,
-    extract_calendar_options,
     extract_booking_details_summary,
+    extract_calendar_options,
     extract_fare_rule_keys,
     extract_fare_rules_text,
     extract_result_metadata,
@@ -597,6 +597,68 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(options[0]["displayTotal"], "USD123.00")
         self.assertEqual(options[0]["slices"][0]["origin"], "LAX")
         self.assertEqual(options[0]["slices"][0]["carrierCodes"], ["B6"])
+
+    def test_extract_solution_options_handles_nested_itinerary_slices(self) -> None:
+        options = extract_solution_options(
+            {
+                "session": "session-id",
+                "solutionSet": "solution-set",
+                "solutionList": {
+                    "solutions": [
+                        {
+                            "id": "live-shape-id",
+                            "displayTotal": "USD376.80",
+                            "itinerary": {
+                                "distance": {"value": 2475, "unit": "MI"},
+                                "slices": [
+                                    {
+                                        "origin": {"code": "LAX"},
+                                        "destination": {"code": "JFK"},
+                                        "departure": "2027-03-10T07:00-08:00",
+                                        "arrival": "2027-03-10T15:30-04:00",
+                                        "duration": 330,
+                                        "carriers": [{"code": "AA", "shortName": "American"}],
+                                        "flights": ["AA118"],
+                                        "stops": [{"code": "ORD"}],
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+
+        self.assertEqual(len(options), 1)
+        self.assertEqual(options[0]["sliceCount"], 1)
+        self.assertEqual(options[0]["slices"][0]["origin"], "LAX")
+        self.assertEqual(options[0]["slices"][0]["destination"], "JFK")
+        self.assertEqual(options[0]["slices"][0]["carrierCodes"], ["AA"])
+        self.assertEqual(options[0]["slices"][0]["flights"], ["AA118"])
+        self.assertEqual(options[0]["slices"][0]["stops"], ["ORD"])
+        self.assertEqual(options[0]["slices"][0]["stopCount"], 1)
+
+    def test_extract_calendar_options_unwraps_api_envelope(self) -> None:
+        options = extract_calendar_options(
+            {
+                "ok": True,
+                "data": {
+                    "calendarOneWay": {
+                        "months": [
+                            {
+                                "year": 2027,
+                                "month": 3,
+                                "weeks": [{"days": [{"date": 5, "minPrice": "USD149.00", "solutionCount": 4}]}],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+
+        self.assertEqual(len(options), 1)
+        self.assertEqual(options[0]["departureDate"], "2027-03-05")
+        self.assertEqual(options[0]["minPrice"], "USD149.00")
 
     def test_extract_slice_solution_options(self) -> None:
         options = extract_slice_solution_options(

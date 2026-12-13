@@ -9,7 +9,6 @@ from typing import Any
 from .client import strip_none
 from .constants import CABIN_CLASSES, DEFAULT_PAX, SUMMARIZER_SETS
 
-
 JsonObject = dict[str, Any]
 
 TIME_WINDOW_PRESETS: dict[int, JsonObject] = {
@@ -557,9 +556,10 @@ def build_calendar_followup_request(
 def extract_calendar_options(calendar_response: JsonObject, *, include_raw: bool = False) -> list[JsonObject]:
     """Extract clickable fuzzy-calendar options from a Matrix calendar response."""
 
-    calendar_payload = calendar_response.get("calendar") or calendar_response.get("calendarOneWay") or calendar_response
+    payload = _unwrap_api_data(calendar_response)
+    calendar_payload = payload.get("calendar") or payload.get("calendarOneWay") or payload
     months = calendar_payload.get("months") or []
-    trip_type = "round-trip" if "calendar" in calendar_response else "one-way"
+    trip_type = "round-trip" if "calendar" in payload else "one-way"
     options: list[JsonObject] = []
     for month in months:
         year = int(month["year"])
@@ -1060,17 +1060,20 @@ def _solution_option(
     include_raw: bool,
 ) -> JsonObject:
     solution = row.get("solution") if isinstance(row.get("solution"), dict) else row
+    itinerary = solution.get("itinerary") if isinstance(solution.get("itinerary"), dict) else {}
     solution_id = solution.get("id") or row.get("id")
+    slices = _solution_slices(solution)
     option: JsonObject = {
         "index": index,
         "id": solution_id,
         "solution": f"{solution_set}/{solution_id}" if solution_set and solution_id else None,
-        "displayTotal": _first_present(row, solution, keys=("displayTotal", "displayPrice", "minPrice")),
-        "total": _first_present(row, solution, keys=("total", "price")),
-        "duration": _first_present(row, solution, keys=("duration", "elapsedTime")),
-        "advisories": _first_present(row, solution, keys=("advisories", "warnings")),
-        "sliceCount": len(solution.get("slices") or []),
-        "slices": _summarize_solution_slices(solution),
+        "displayTotal": _first_present(row, solution, itinerary, keys=("displayTotal", "displayPrice", "minPrice")),
+        "total": _first_present(row, solution, itinerary, keys=("total", "price")),
+        "duration": _first_present(row, solution, itinerary, keys=("duration", "elapsedTime")),
+        "distance": _first_present(row, solution, itinerary, keys=("distance",)),
+        "advisories": _first_present(row, solution, itinerary, keys=("advisories", "warnings")),
+        "sliceCount": len(slices),
+        "slices": [_summarize_solution_slice(slice_index, slice_) for slice_index, slice_ in enumerate(slices)],
     }
     if include_raw:
         option["raw"] = deepcopy(row)
@@ -1087,7 +1090,10 @@ def _booking_slice_summary(index: int, slice_: JsonObject) -> JsonObject:
             "departure": slice_.get("departure"),
             "arrival": slice_.get("arrival"),
             "stopCount": slice_.get("stopCount"),
-            "segments": [_booking_segment_summary(segment_index, segment) for segment_index, segment in enumerate(segments)],
+            "segments": [
+                _booking_segment_summary(segment_index, segment)
+                for segment_index, segment in enumerate(segments)
+            ],
         }
     )
 
@@ -1180,11 +1186,17 @@ def _fare_rule_block_summary(index: int, block: Any) -> JsonObject:
     return {"index": index, "text": str(block)}
 
 
+def _solution_slices(solution: JsonObject) -> list[JsonObject]:
+    slices = solution.get("slices")
+    if not slices and isinstance(solution.get("itinerary"), dict):
+        slices = solution["itinerary"].get("slices")
+    return [slice_ for slice_ in (slices or []) if isinstance(slice_, dict)]
+
+
 def _summarize_solution_slices(solution: JsonObject) -> list[JsonObject]:
     return [
         _summarize_solution_slice(index, slice_)
-        for index, slice_ in enumerate(solution.get("slices") or [])
-        if isinstance(slice_, dict)
+        for index, slice_ in enumerate(_solution_slices(solution))
     ]
 
 
@@ -1198,18 +1210,41 @@ def _summarize_solution_slice(index: int, slice_: JsonObject) -> JsonObject:
     ]
     first_leg = legs[0] if legs else {}
     last_leg = legs[-1] if legs else {}
-    carriers = sorted(
-        {
-            str(value)
+
+    carrier_values: set[str] = set()
+    for carrier in slice_.get("carriers") or []:
+        code = _location_code(carrier)
+        if code:
+            carrier_values.add(str(code))
+    for segment in segments:
+        for raw_carrier in (
+            segment.get("carrier"),
+            segment.get("marketingCarrier"),
+            segment.get("airline"),
+        ):
+            code = _location_code(raw_carrier)
+            if code:
+                carrier_values.add(str(code))
+    carriers = sorted(carrier_values)
+
+    flights = [
+        str(_flight_number(flight))
+        for flight in (slice_.get("flights") or [])
+        if flight
+    ]
+    if not flights and segments:
+        flights = [
+            str(_flight_number(segment.get("flight")))
             for segment in segments
-            for value in (
-                segment.get("carrier"),
-                segment.get("marketingCarrier"),
-                segment.get("airline"),
-            )
-            if value
-        }
-    )
+            if segment.get("flight")
+        ]
+
+    raw_stops = slice_.get("stops") or []
+    stop_codes = [str(_location_code(stop)) for stop in raw_stops if _location_code(stop)]
+    stop_count = slice_.get("stopCount")
+    if stop_count is None and raw_stops:
+        stop_count = len(raw_stops)
+
     return strip_none(
         {
             "index": index,
@@ -1218,8 +1253,10 @@ def _summarize_solution_slice(index: int, slice_: JsonObject) -> JsonObject:
             "departure": _first_present(slice_, first_leg, keys=("departure", "departureTime")),
             "arrival": _first_present(slice_, last_leg, keys=("arrival", "arrivalTime")),
             "duration": _first_present(slice_, keys=("duration", "elapsedTime")),
-            "stopCount": slice_.get("stopCount"),
+            "stopCount": stop_count,
+            "stops": stop_codes or None,
             "carrierCodes": carriers or None,
+            "flights": flights or None,
             "segmentCount": len(segments) if segments else None,
             "legCount": len(legs) if legs else None,
         }
@@ -1364,7 +1401,8 @@ def _calendar_option_from_duration(
 ) -> JsonObject:
     stay_duration = duration_option.get("tripLength")
     return_date = None
-    slices = duration_option.get("solution", {}).get("slices") or []
+    solution = duration_option.get("solution") or {}
+    slices = _solution_slices(solution)
     if len(slices) > 1 and isinstance(slices[1].get("departure"), str):
         return_date = slices[1]["departure"][:10]
     elif stay_duration is not None:
