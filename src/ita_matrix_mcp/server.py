@@ -124,7 +124,7 @@ class ExactSliceInput(BaseModel):
     )
     commandLine: str | None = Field(
         default=None,
-        description="Matrix extension codes, e.g. '-overnight; +alliance star-alliance'.",
+        description="Matrix extension codes, e.g. '-overnight; alliance star-alliance'.",
     )
     routeLanguage: str | None = Field(
         default=None,
@@ -494,7 +494,24 @@ def create_server(
         currency: str | None = None,
         sales_city: str | None = None,
         filters: JsonObject | None = None,
-        extra_slice_fields: JsonObject | None = None,
+        extra_slice_fields: Annotated[
+            JsonObject | None,
+            Field(
+                description=(
+                    "Optional outbound slice fields, e.g. "
+                    "{'routeLanguage': 'UA+', 'commandLine': 'alliance star-alliance'}."
+                )
+            ),
+        ] = None,
+        return_slice_fields: Annotated[
+            JsonObject | None,
+            Field(
+                description=(
+                    "Optional return slice fields for round-trip calendars, e.g. "
+                    "{'routeLanguage': 'UA+', 'commandLine': '-overnight'}."
+                )
+            ),
+        ] = None,
         page_size: int = 25,
         force_refresh: ForceRefresh = False,
         include_raw: bool = False,
@@ -522,6 +539,7 @@ def create_server(
                 sales_city=sales_city,
                 filter_=filters,
                 extra_slice_fields=extra_slice_fields,
+                return_slice_fields=return_slice_fields,
             )
         except ValueError as exc:
             _log_tool_call("ita_matrix_search_calendar", started_at, ok=False)

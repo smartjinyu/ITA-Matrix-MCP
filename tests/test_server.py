@@ -54,10 +54,15 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         calendar_schema = tools["ita_matrix_search_calendar"].input_schema["properties"]
         self.assertEqual(calendar_schema["trip_type"]["enum"], ["round-trip", "one-way"])
+        self.assertIn("extra_slice_fields", calendar_schema)
+        self.assertIn("return_slice_fields", calendar_schema)
 
         slices_schema = tools["ita_matrix_search_flights"].input_schema["properties"]["slices"]
         self.assertEqual(slices_schema["minItems"], 1)
         self.assertEqual(slices_schema["items"]["required"], ["origin", "destination", "date"])
+        cmd_desc = slices_schema["items"]["properties"]["commandLine"]["description"]
+        self.assertNotIn("+alliance", cmd_desc)
+        self.assertIn("alliance star-alliance", cmd_desc)
 
     async def test_cached_search_booking_details_and_fare_rules_flow(self) -> None:
         fake_client = MagicMock()
@@ -218,6 +223,79 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(follow_res.data["ok"])
             self.assertEqual(follow_res.data["parent_search_id"], cal_id)
             self.assertEqual(follow_res.data["options"][0]["id"], "s1")
+
+    async def test_round_trip_calendar_slice_fields_flow_to_followup(self) -> None:
+        fake_client = MagicMock()
+        fake_client.search.side_effect = [
+            {
+                "session": "cal-rt-sess",
+                "calendar": {
+                    "months": [
+                        {
+                            "year": 2027,
+                            "month": 3,
+                            "weeks": [
+                                {
+                                    "days": [
+                                        {
+                                            "date": 10,
+                                            "minPrice": "USD799.00",
+                                            "solutionCount": 2,
+                                            "tripDuration": {
+                                                "options": [
+                                                    {
+                                                        "tripLength": 5,
+                                                        "minPrice": "USD799.00",
+                                                        "solutionCount": 2,
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+            {
+                "session": "exact-rt-sess",
+                "solutionSet": "exact-rt-set",
+                "solutionList": {"solutions": [{"id": "s-rt", "displayTotal": "USD799.00"}]},
+            },
+        ]
+
+        server = create_server(client=fake_client, search_cache=SearchCache())
+        async with Client(server) as client:
+            cal_res = await client.call_tool(
+                "ita_matrix_search_calendar",
+                {
+                    "trip_type": "round-trip",
+                    "origin_codes": ["SEA"],
+                    "destination_codes": ["ICN"],
+                    "start_date": "2027-03-01",
+                    "end_date": "2027-03-31",
+                    "min_stay": 5,
+                    "max_stay": 7,
+                    "extra_slice_fields": {"routeLanguage": "AS119", "commandLine": "alliance oneworld"},
+                    "return_slice_fields": {"routeLanguage": "AS+", "commandLine": "-overnight"},
+                },
+            )
+            self.assertTrue(cal_res.data["ok"])
+            follow_res = await client.call_tool(
+                "ita_matrix_calendar_followup",
+                {"search_id": cal_res.data["search_id"], "option_index": 0},
+            )
+            self.assertTrue(follow_res.data["ok"])
+
+        cal_req = fake_client.search.call_args_list[0].args[0]
+        follow_req = fake_client.search.call_args_list[1].args[0]
+        self.assertEqual(cal_req["inputs"]["slices"][0]["routeLanguage"], "AS119")
+        self.assertEqual(cal_req["inputs"]["slices"][1]["routeLanguage"], "AS+")
+        self.assertEqual(follow_req["inputs"]["slices"][0]["routeLanguage"], "AS119")
+        self.assertEqual(follow_req["inputs"]["slices"][0]["commandLine"], "alliance oneworld")
+        self.assertEqual(follow_req["inputs"]["slices"][1]["routeLanguage"], "AS+")
+        self.assertEqual(follow_req["inputs"]["slices"][1]["commandLine"], "-overnight")
 
     async def test_raw_request_rejects_full_urls(self) -> None:
         server = create_server(client=MagicMock(), search_cache=SearchCache())

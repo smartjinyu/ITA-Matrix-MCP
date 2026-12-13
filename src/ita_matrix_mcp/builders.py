@@ -410,6 +410,7 @@ def build_calendar_search_request(
     sorts: str = "default",
     filter_: JsonObject | None = None,
     extra_slice_fields: JsonObject | None = None,
+    return_slice_fields: JsonObject | None = None,
     extra_inputs: JsonObject | None = None,
     extra_request_fields: JsonObject | None = None,
 ) -> JsonObject:
@@ -417,6 +418,8 @@ def build_calendar_search_request(
 
     `trip_type` accepts `round-trip` or `one-way`. Round-trip calendar searches
     use `min_stay`/`max_stay` as the Matrix layover duration range.
+    `extra_slice_fields` applies to the outbound slice; `return_slice_fields`
+    applies to the return slice when `trip_type == 'round-trip'`.
     """
 
     trip_type = trip_type.lower()
@@ -431,12 +434,13 @@ def build_calendar_search_request(
         first_slice.update(deepcopy(extra_slice_fields))
     slices = [first_slice]
     if trip_type == "round-trip":
-        slices.append(
-            {
-                "origins": _code_list(destination_codes),
-                "destinations": _code_list(origin_codes),
-            }
-        )
+        return_slice = {
+            "origins": _code_list(destination_codes),
+            "destinations": _code_list(origin_codes),
+        }
+        if return_slice_fields:
+            return_slice.update(deepcopy(return_slice_fields))
+        slices.append(return_slice)
 
     summarizer_set = "calendarRoundTrip" if trip_type == "round-trip" else "calendarOneWay"
     inputs: JsonObject = {
@@ -500,11 +504,11 @@ def build_calendar_followup_request(
     if not original_slices:
         raise ValueError("Calendar followup requires base calendar slices")
 
-    outbound = {
-        "origins": _code_list(original_slices[0].get("origins") or original_slices[0].get("origin")),
-        "destinations": _code_list(original_slices[0].get("destinations") or original_slices[0].get("destination")),
-        "date": departure_date,
-    }
+    outbound_source = original_slices[0] if isinstance(original_slices[0], dict) else {}
+    outbound = deepcopy(outbound_source)
+    outbound["origins"] = _code_list(outbound_source.get("origins") or outbound_source.get("origin"))
+    outbound["destinations"] = _code_list(outbound_source.get("destinations") or outbound_source.get("destination"))
+    outbound["date"] = departure_date
     slices = [_normalize_exact_slice(outbound)]
 
     is_round_trip = len(original_slices) > 1 or return_date is not None or stay_duration_nights is not None
@@ -513,22 +517,21 @@ def build_calendar_followup_request(
             if stay_duration_nights is None:
                 raise ValueError("Round-trip calendar followup requires return_date or stay_duration_nights")
             return_date = _add_days(departure_date, stay_duration_nights)
-        inbound_source = original_slices[1] if len(original_slices) > 1 else {}
-        inbound = {
-            "origins": _code_list(
-                inbound_source.get("origins")
-                or inbound_source.get("origin")
-                or original_slices[0].get("destinations")
-                or original_slices[0].get("destination")
-            ),
-            "destinations": _code_list(
-                inbound_source.get("destinations")
-                or inbound_source.get("destination")
-                or original_slices[0].get("origins")
-                or original_slices[0].get("origin")
-            ),
-            "date": return_date,
-        }
+        inbound_source = original_slices[1] if len(original_slices) > 1 and isinstance(original_slices[1], dict) else {}
+        inbound = deepcopy(inbound_source)
+        inbound["origins"] = _code_list(
+            inbound_source.get("origins")
+            or inbound_source.get("origin")
+            or outbound_source.get("destinations")
+            or outbound_source.get("destination")
+        )
+        inbound["destinations"] = _code_list(
+            inbound_source.get("destinations")
+            or inbound_source.get("destination")
+            or outbound_source.get("origins")
+            or outbound_source.get("origin")
+        )
+        inbound["date"] = return_date
         slices.append(_normalize_exact_slice(inbound))
         stay = stay_duration_nights
         if stay is None:

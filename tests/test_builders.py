@@ -253,6 +253,53 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(request["inputs"]["slices"][1]["date"], "2026-09-17")
         self.assertEqual(request["inputs"]["layover"], {"min": 7, "max": 7})
 
+    def test_calendar_round_trip_slice_fields_and_followup_preservation(self) -> None:
+        base = build_calendar_search_request(
+            trip_type="round-trip",
+            origin_codes=["SEA"],
+            destination_codes=["ICN"],
+            start_date="2026-09-01",
+            end_date="2026-09-30",
+            min_stay=5,
+            max_stay=7,
+            extra_slice_fields={"routeLanguage": "AS119", "commandLine": "f bc=g"},
+            return_slice_fields={"routeLanguage": "AS+", "commandLine": "alliance oneworld"},
+        )
+
+        self.assertEqual(base["inputs"]["slices"][0]["routeLanguage"], "AS119")
+        self.assertEqual(base["inputs"]["slices"][0]["commandLine"], "f bc=g")
+        self.assertEqual(base["inputs"]["slices"][1]["routeLanguage"], "AS+")
+        self.assertEqual(base["inputs"]["slices"][1]["commandLine"], "alliance oneworld")
+
+        followup = build_calendar_followup_request(
+            base_calendar_request=base,
+            calendar_session="cal-sess-rt",
+            departure_date="2026-09-10",
+            stay_duration_nights=6,
+        )
+
+        self.assertEqual(followup["inputs"]["slices"][0]["date"], "2026-09-10")
+        self.assertEqual(followup["inputs"]["slices"][0]["routeLanguage"], "AS119")
+        self.assertEqual(followup["inputs"]["slices"][0]["commandLine"], "f bc=g")
+        self.assertEqual(followup["inputs"]["slices"][1]["date"], "2026-09-16")
+        self.assertEqual(followup["inputs"]["slices"][1]["routeLanguage"], "AS+")
+        self.assertEqual(followup["inputs"]["slices"][1]["commandLine"], "alliance oneworld")
+
+    def test_calendar_round_trip_outbound_extra_fields_do_not_leak_to_return(self) -> None:
+        base = build_calendar_search_request(
+            trip_type="round-trip",
+            origin_codes=["SEA"],
+            destination_codes=["ICN"],
+            start_date="2026-09-01",
+            end_date="2026-09-30",
+            min_stay=5,
+            max_stay=7,
+            extra_slice_fields={"routeLanguage": "AS119"},
+        )
+
+        self.assertEqual(base["inputs"]["slices"][0]["routeLanguage"], "AS119")
+        self.assertNotIn("routeLanguage", base["inputs"]["slices"][1])
+
     def test_extract_round_trip_calendar_options(self) -> None:
         options = extract_calendar_options(
             {
