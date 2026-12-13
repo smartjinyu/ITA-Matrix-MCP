@@ -399,7 +399,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_require_auth_fails_closed_without_tokens(self) -> None:
         with self.assertRaises(RuntimeError):
-            create_server(auth_token="", auth_tokens="", require_auth=True)
+            create_server(auth_tokens="", require_auth=True)
 
     async def test_search_dedupe_and_force_refresh(self) -> None:
         fake_client = MagicMock()
@@ -473,8 +473,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             client=fake_client,
             search_cache=SearchCache(),
             static_cache=TTLCache(),
-            auth_token=secret,
-            auth_tokens="",
+            auth_tokens=secret,
             require_auth=True,
         )
         app = server.http_app(path="/mcp", stateless_http=True)
@@ -539,7 +538,6 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 client=fake_client,
                 search_cache=SearchCache(),
                 static_cache=TTLCache(),
-                auth_token="",
                 auth_tokens="",
                 require_auth=False,
             )

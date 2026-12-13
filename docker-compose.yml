@@ -33,8 +33,7 @@ services:
 
       # Authentication (optional on LAN-only behind NPM Access List; REQUIRED before exposing to WAN!)
       # Generate a token with: openssl rand -hex 32
-      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
-      # Optional comma-separated tokens for rotation or per-client labels (e.g. "antigravity:tok1,claude:tok2")
+      # Supports one token ("tok1"), multiple ("tok1,tok2"), or labeled per-client tokens ("antigravity:tok1,claude:tok2").
       MCP_AUTH_TOKENS: ${MCP_AUTH_TOKENS:-}
       # Set to "true" when exposing to WAN so the container refuses to start if no token is configured.
       MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}

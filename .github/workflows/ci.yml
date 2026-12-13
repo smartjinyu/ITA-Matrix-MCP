@@ -77,7 +77,7 @@ jobs:
         run: |
           docker run -d --name ita-ci-smoke \
             -p 127.0.0.1:8000:8000 \
-            -e MCP_AUTH_TOKEN=ci-smoke-secret \
+            -e MCP_AUTH_TOKENS=ci-smoke-secret \
             -e MCP_REQUIRE_AUTH=true \
             ita-matrix-mcp:ci
 

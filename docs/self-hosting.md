@@ -15,7 +15,7 @@ Nginx Proxy Manager (TLS termination, LAN Access List, long read timeout, buffer
    ▼
 ita-matrix-mcp container (:8000)
    ├── GET  /health   (unauthenticated health probe for Docker/Portainer/Uptime Kuma)
-   └── POST/GET /mcp  (Streamable HTTP MCP endpoint; Bearer auth when MCP_AUTH_TOKEN is set)
+   └── POST/GET /mcp  (Streamable HTTP MCP endpoint; Bearer auth when MCP_AUTH_TOKENS is set)
           │
           ▼
    https://alkalimatrix-pa.googleapis.com (ITA Matrix backend via curl-cffi)
@@ -128,11 +128,11 @@ If you later decide to expose the MCP server to the public internet (instead of 
    ```
 2. **Enable mandatory authentication in Portainer stack env vars:**
    ```env
-   MCP_AUTH_TOKEN=<your-generated-64-char-hex-token>
+   MCP_AUTH_TOKENS=<your-generated-64-char-hex-token>
    MCP_REQUIRE_AUTH=true
    ```
    - `MCP_REQUIRE_AUTH=true` is a fail-closed safeguard: the container refuses to boot if the token variable is accidentally cleared.
-   - To issue separate revocable tokens per client (or rotate zero-downtime), use `MCP_AUTH_TOKENS`:
+   - To issue separate revocable tokens per client (or rotate zero-downtime), pass a comma-separated list or `label:token` pairs:
      ```env
      MCP_AUTH_TOKENS=antigravity:<token1>,claude:<token2>
      ```
@@ -167,7 +167,7 @@ If you later decide to expose the MCP server to the public internet (instead of 
 
 ## 4. Connecting MCP Clients Over Streamable HTTP
 
-Replace `https://ita-mcp.yourdomain.com/mcp` with your NPM URL, and include the `Authorization` header whenever `MCP_AUTH_TOKEN` is enabled.
+Replace `https://ita-mcp.yourdomain.com/mcp` with your NPM URL, and include the `Authorization` header whenever `MCP_AUTH_TOKENS` is enabled.
 
 ### Claude Code
 

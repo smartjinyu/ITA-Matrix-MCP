@@ -162,26 +162,18 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _parse_auth_tokens(
-    *,
-    auth_token: str | None = None,
-    auth_tokens: str | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Parse static bearer tokens from explicit args or env vars.
+def _parse_auth_tokens(*, auth_tokens: str | None = None) -> dict[str, dict[str, Any]]:
+    """Parse static bearer tokens from explicit arg or `MCP_AUTH_TOKENS` env var.
 
-    Supports either raw tokens (`secret1,secret2`) or labeled entries
-    (`antigravity:secret1,claude:secret2`) in `MCP_AUTH_TOKENS`.
+    Supports a single raw token (`secret`), comma-separated tokens (`secret1,secret2`),
+    or labeled entries (`antigravity:secret1,claude:secret2`).
     """
 
     token_map: dict[str, dict[str, Any]] = {}
-    single = auth_token if auth_token is not None else os.environ.get("MCP_AUTH_TOKEN", "")
-    multiple = auth_tokens if auth_tokens is not None else os.environ.get("MCP_AUTH_TOKENS", "")
+    raw_tokens = auth_tokens if auth_tokens is not None else os.environ.get("MCP_AUTH_TOKENS", "")
 
-    if single and single.strip():
-        token_map[single.strip()] = {"client_id": "mcp-client", "scopes": ["mcp:all"]}
-
-    if multiple and multiple.strip():
-        for index, raw_item in enumerate(multiple.split(","), start=1):
+    if raw_tokens and raw_tokens.strip():
+        for index, raw_item in enumerate(raw_tokens.split(","), start=1):
             item = raw_item.strip()
             if not item:
                 continue
@@ -286,18 +278,15 @@ def create_server(
     client: ItaMatrixClient | None = None,
     search_cache: SearchCache | None = None,
     static_cache: TTLCache | None = None,
-    auth_token: str | None = None,
     auth_tokens: str | None = None,
     require_auth: bool | None = None,
 ) -> FastMCP:
     """Create and configure the ITA Matrix FastMCP server instance."""
 
-    token_map = _parse_auth_tokens(auth_token=auth_token, auth_tokens=auth_tokens)
+    token_map = _parse_auth_tokens(auth_tokens=auth_tokens)
     must_require_auth = _env_bool("MCP_REQUIRE_AUTH", False) if require_auth is None else require_auth
     if must_require_auth and not token_map:
-        raise RuntimeError(
-            "MCP_REQUIRE_AUTH is enabled, but neither MCP_AUTH_TOKEN nor MCP_AUTH_TOKENS is configured."
-        )
+        raise RuntimeError("MCP_REQUIRE_AUTH is enabled, but MCP_AUTH_TOKENS is not configured.")
 
     auth_provider = StaticTokenVerifier(tokens=token_map) if token_map else None
     api_client = client or ItaMatrixClient()
@@ -1181,7 +1170,7 @@ def main(argv: list[str] | None = None) -> None:
         logger.warning(
             "Starting HTTP MCP server WITHOUT bearer token authentication. "
             "Keep this service LAN-only behind Nginx Proxy Manager Access Lists, "
-            "or set MCP_AUTH_TOKEN and MCP_REQUIRE_AUTH=true before exposing to WAN."
+            "or set MCP_AUTH_TOKENS and MCP_REQUIRE_AUTH=true before exposing to WAN."
         )
 
     uvicorn_config: dict[str, Any] = {

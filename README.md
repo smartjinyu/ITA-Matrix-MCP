@@ -9,7 +9,7 @@ This project exposes ITA Matrix flight search, fuzzy calendar search, result vie
 - **Lean 11-tool MCP surface** (~75% smaller prompt schema overhead compared to raw helper wrappers)
 - **Server-side `search_id` session & dedupe cache** (bounded TTL/LRU) so follow-ups only pass `search_id` + `option_index`/`solution_id`, identical searches deduplicate for 3 minutes, and static airport/currency lookups cache for 24h (all supporting `force_refresh=true` to bypass cache)
 - **Resilient outbound HTTP client** with per-route pooled `curl-cffi` sessions, `/v1/search` concurrency capping & spacing, round-robin load balancing across direct egress + configured HTTP/SOCKS proxies with unhealthy-route cooldown failover, transient HTTP 429/5xx & Matrix availability retries, and live Alkali JS bundle API key auto-discovery
-- **Self-hosting ready** with Streamable HTTP (`/mcp`), SSE, and `stdio` transports, optional Bearer token authentication (`MCP_AUTH_TOKEN` / `MCP_AUTH_TOKENS` + fail-closed `MCP_REQUIRE_AUTH`), unauthenticated `/health` probe, multi-stage non-root `Dockerfile`, and Portainer-ready `docker-compose.yml`
+- **Self-hosting ready** with Streamable HTTP (`/mcp`), SSE, and `stdio` transports, optional Bearer token authentication (`MCP_AUTH_TOKENS` + fail-closed `MCP_REQUIRE_AUTH`), unauthenticated `/health` probe, multi-stage non-root `Dockerfile`, and Portainer-ready `docker-compose.yml`
 
 ## Self-Hosting (Docker / Portainer + Nginx Proxy Manager)
 
@@ -79,7 +79,7 @@ codex mcp add ita-matrix -- uvx --from git+https://github.com/smartjinyu/ITA-Mat
 
 ## Environment Variables
 
-See [.env.example](.env.example) for the complete list of supported environment variables (`MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_PATH`, `MCP_STATELESS_HTTP`, `MCP_AUTH_TOKEN`, `MCP_AUTH_TOKENS`, `MCP_REQUIRE_AUTH`, `MCP_TRUST_PROXY_HEADERS`, `MCP_FORWARDED_ALLOW_IPS`, `ITA_MATRIX_TIMEOUT_SECONDS`, `ITA_MATRIX_CACHE_TTL_SECONDS`, `ITA_MATRIX_API_KEY`, etc.).
+See [.env.example](.env.example) for the complete list of supported environment variables (`MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_PATH`, `MCP_STATELESS_HTTP`, `MCP_AUTH_TOKENS`, `MCP_REQUIRE_AUTH`, `MCP_TRUST_PROXY_HEADERS`, `MCP_FORWARDED_ALLOW_IPS`, `ITA_MATRIX_TIMEOUT_SECONDS`, `ITA_MATRIX_CACHE_TTL_SECONDS`, `ITA_MATRIX_API_KEY`, etc.).
 
 ## Development Checks
 
