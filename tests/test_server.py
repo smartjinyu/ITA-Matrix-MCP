@@ -1,47 +1,38 @@
+import json
 import unittest
+from unittest.mock import MagicMock
 
+import httpx
 from fastmcp import Client
 
-from ita_matrix_mcp.server import mcp
+from ita_matrix_mcp.cache import SearchCache
+from ita_matrix_mcp.server import create_server, mcp
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_server_lists_core_tools(self) -> None:
+    async def test_server_exposes_lean_core_tools_and_compact_schema(self) -> None:
         async with Client(mcp) as client:
             tools = await client.list_tools()
 
         names = {tool.name for tool in tools}
-        self.assertIn("ita_matrix_build_time_ranges", names)
-        self.assertIn("ita_matrix_build_date_modifier", names)
-        self.assertIn("ita_matrix_build_page", names)
-        self.assertIn("ita_matrix_build_pax", names)
-        self.assertIn("ita_matrix_build_sort", names)
-        self.assertIn("ita_matrix_build_search_options", names)
-        self.assertIn("ita_matrix_build_exact_slice", names)
-        self.assertIn("ita_matrix_build_top_level_filter", names)
-        self.assertIn("ita_matrix_build_slice_filter", names)
-        self.assertIn("ita_matrix_search_exact", names)
-        self.assertIn("ita_matrix_search_one_way_exact", names)
-        self.assertIn("ita_matrix_search_multi_city_exact", names)
-        self.assertIn("ita_matrix_search_calendar", names)
-        self.assertIn("ita_matrix_extract_calendar_options", names)
-        self.assertIn("ita_matrix_extract_solution_options", names)
-        self.assertIn("ita_matrix_extract_slice_solution_options", names)
-        self.assertIn("ita_matrix_extract_result_metadata", names)
-        self.assertIn("ita_matrix_extract_booking_details_summary", names)
-        self.assertIn("ita_matrix_extract_fare_rules_text", names)
-        self.assertIn("ita_matrix_search_calendar_followup", names)
-        self.assertIn("ita_matrix_search_calendar_followup_from_option", names)
-        self.assertIn("ita_matrix_search_raw", names)
-        self.assertIn("ita_matrix_get_booking_details", names)
-        self.assertIn("ita_matrix_get_result_view", names)
-        self.assertIn("ita_matrix_get_by_slice_view", names)
-        self.assertIn("ita_matrix_get_timebar_view", names)
-        self.assertIn("ita_matrix_get_slice_selection_complete", names)
-        self.assertIn("ita_matrix_get_fare_rules", names)
-        self.assertIn("ita_matrix_get_all_fare_rules_for_solution", names)
-        self.assertIn("ita_matrix_extract_fare_rule_keys", names)
-        self.assertIn("ita_matrix_summarize_raw", names)
+        expected = {
+            "ita_matrix_api_metadata",
+            "ita_matrix_search_flights",
+            "ita_matrix_search_calendar",
+            "ita_matrix_calendar_followup",
+            "ita_matrix_get_result_view",
+            "ita_matrix_get_booking_details",
+            "ita_matrix_get_fare_rules",
+            "ita_matrix_lookup_location",
+            "ita_matrix_find_airports_near_coords",
+            "ita_matrix_list_currencies",
+            "ita_matrix_raw_request",
+        }
+        self.assertEqual(names, expected)
+
+        total_schema_bytes = sum(len(json.dumps(tool.model_dump())) for tool in tools)
+        # Previously 43 tools emitted ~59,717 bytes; the lean surface should stay well under 25 KB.
+        self.assertLess(total_schema_bytes, 25_000)
 
     async def test_metadata_tool(self) -> None:
         async with Client(mcp) as client:
@@ -52,137 +43,248 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data["time_window_presets"]["1"]["min"], "8:00")
         self.assertEqual(result.data["sort_keys"]["default"]["column"], "price")
         self.assertEqual(result.data["passenger_fields"]["adults"], 1)
-        self.assertIn("COACH", result.data["cabin_classes"])
         self.assertIn("PREMIUM-COACH", result.data["cabin_classes"])
-        self.assertEqual(result.data["cabin_display_names"]["PREMIUM-COACH"], "Premium Economy")
-        self.assertEqual(result.data["extra_stop_options"]["1"], "Up to 1 extra stop")
-        self.assertIn("calendar followup search", result.data["verified_flows"])
-        self.assertIn("calendar option extraction", result.data["verified_flows"])
-        self.assertIn("timebar result view", result.data["verified_flows"])
-        self.assertIn("one-way timebar result view", result.data["verified_flows"])
-        self.assertIn("slice selection complete", result.data["verified_flows"])
-        self.assertIn("raw complete fare rules", result.data["verified_flows"])
 
-    async def test_tool_schemas_describe_calendar_and_multicity_inputs(self) -> None:
+    async def test_tool_schemas_describe_calendar_and_flight_inputs(self) -> None:
         async with Client(mcp) as client:
             tools = {tool.name: tool for tool in await client.list_tools()}
 
-        calendar_schema = tools["ita_matrix_search_calendar"].inputSchema["properties"]
+        calendar_schema = tools["ita_matrix_search_calendar"].input_schema["properties"]
         self.assertEqual(calendar_schema["trip_type"]["enum"], ["round-trip", "one-way"])
-        self.assertIn("lowercase", calendar_schema["trip_type"]["description"])
 
-        slices_schema = tools["ita_matrix_search_multi_city_exact"].inputSchema["properties"]["slices"]
-        self.assertEqual(slices_schema["minItems"], 2)
-        self.assertIn("not origin_codes", slices_schema["description"])
-        slice_properties = slices_schema["items"]["properties"]
-        self.assertIn("not origin_codes", slice_properties["origin"]["description"])
-        self.assertIn("not destination_codes", slice_properties["destination"]["description"])
+        slices_schema = tools["ita_matrix_search_flights"].input_schema["properties"]["slices"]
+        self.assertEqual(slices_schema["minItems"], 1)
         self.assertEqual(slices_schema["items"]["required"], ["origin", "destination", "date"])
 
-    async def test_exact_search_request_tool_accepts_described_slice_shape(self) -> None:
-        async with Client(mcp) as client:
-            result = await client.call_tool(
-                "ita_matrix_build_exact_search_request",
-                {
-                    "slices": [
-                        {"origin": "tyo", "destination": "osa", "date": "2026-08-06"},
-                        {"origin": ["kix"], "destination": ["hnd"], "date": "2026-08-21"},
-                    ],
-                    "pax": {"adults": 2},
-                },
-            )
-
-        slices = result.data["request"]["inputs"]["slices"]
-        self.assertEqual(slices[0]["origins"], ["TYO"])
-        self.assertEqual(slices[0]["destinations"], ["OSA"])
-        self.assertEqual(slices[1]["origins"], ["KIX"])
-        self.assertEqual(result.data["request"]["inputs"]["pax"]["adults"], 2)
-
-    async def test_advanced_slice_helper_tool(self) -> None:
-        async with Client(mcp) as client:
-            result = await client.call_tool(
-                "ita_matrix_build_exact_slice",
-                {
-                    "origin_codes": ["lax"],
-                    "destination_codes": ["jfk"],
-                    "date": "2026-09-24",
-                    "date_modifier_minus": 1,
-                    "date_modifier_plus": 1,
-                    "preferred_time_preset_indices": [1],
-                },
-            )
-
-        self.assertTrue(result.data["ok"])
-        self.assertEqual(result.data["slice"]["origins"], ["LAX"])
-        self.assertEqual(result.data["slice"]["timeRanges"], [{"min": "8:00", "max": "11:00"}])
-
-    async def test_page_sort_and_solution_option_tools(self) -> None:
-        async with Client(mcp) as client:
-            page = await client.call_tool("ita_matrix_build_page", {"current": 2, "size": 10})
-            pax = await client.call_tool("ita_matrix_build_pax", {"adults": 2, "children": 1})
-            sort = await client.call_tool("ita_matrix_build_sort", {"active": "departure", "direction": "desc"})
-            search_options = await client.call_tool(
-                "ita_matrix_build_search_options",
-                {
-                    "cabin": "premium_coach",
-                    "max_stop_count": -1,
-                    "max_legs_relative_to_min": 2,
-                    "currency": "usd",
-                    "sales_city": "nyc",
-                },
-            )
-            options = await client.call_tool(
-                "ita_matrix_extract_solution_options",
-                {
-                    "search_response": {
-                        "solutionSet": "solution-set",
-                        "solutionList": {"solutions": [{"id": "solution-id", "displayTotal": "USD1"}]},
-                    }
-                },
-            )
-            rules = await client.call_tool(
-                "ita_matrix_extract_fare_rules_text",
-                {
-                    "fare_rules_response": {
-                        "fareRules": {
-                            "carrier": "DL",
-                            "ruleSets": [{"rules": [{"category": 0, "blocks": ["TEXT"]}]}],
-                        }
-                    }
-                },
-            )
-
-        self.assertEqual(page.data["page"], {"current": 2, "size": 10})
-        self.assertEqual(pax.data["pax"]["adults"], 2)
-        self.assertEqual(pax.data["pax"]["children"], 1)
-        self.assertEqual(sort.data["sorts"], "-departure")
-        self.assertEqual(search_options.data["options"]["cabin"], "PREMIUM-COACH")
-        self.assertNotIn("maxStopCount", search_options.data["options"])
-        self.assertEqual(search_options.data["options"]["currency"], "USD")
-        self.assertEqual(options.data["options"][0]["solution"], "solution-set/solution-id")
-        self.assertEqual(rules.data["fareRulesText"]["rules"][0]["text"], "TEXT")
-
-    async def test_calendar_options_helper_tool(self) -> None:
-        async with Client(mcp) as client:
-            result = await client.call_tool(
-                "ita_matrix_extract_calendar_options",
-                {
-                    "calendar_response": {
-                        "calendarOneWay": {
-                            "months": [
+    async def test_cached_search_booking_details_and_fare_rules_flow(self) -> None:
+        fake_client = MagicMock()
+        fake_client.search.return_value = {
+            "session": "sess-123",
+            "solutionSet": "solset-abc",
+            "solutionCount": 1,
+            "solutionList": {
+                "solutions": [
+                    {
+                        "id": "sol-001",
+                        "displayTotal": "USD376.80",
+                        "itinerary": {
+                            "slices": [
                                 {
-                                    "year": 2026,
-                                    "month": 9,
-                                    "weeks": [{"days": [{"date": 1, "minPrice": "USD89.00", "solutionCount": 2}]}],
+                                    "origin": {"code": "LAX"},
+                                    "destination": {"code": "JFK"},
+                                    "departure": "2027-03-10T08:00-08:00",
+                                    "arrival": "2027-03-10T16:30-04:00",
+                                    "carriers": [{"code": "AA"}],
+                                    "flights": ["AA118"],
                                 }
                             ]
-                        }
+                        },
                     }
+                ]
+            },
+        }
+        booking_details_payload = {
+            "bookingDetails": {
+                "id": "sol-001",
+                "displayTotal": "USD376.80",
+                "passengerCount": 1,
+                "itinerary": {
+                    "slices": [
+                        {
+                            "origin": {"code": "LAX"},
+                            "destination": {"code": "JFK"},
+                            "segments": [
+                                {
+                                    "carrier": {"code": "AA"},
+                                    "flight": {"number": "118"},
+                                    "bookingInfos": [{"bookingCode": "B", "cabin": "COACH"}],
+                                    "legs": [{"aircraft": {"code": "321"}}],
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "tickets": [
+                    {
+                        "pricings": [
+                            {
+                                "displayPrice": "USD376.80",
+                                "fares": [
+                                    {
+                                        "carrier": "AA",
+                                        "code": "OUAZUNBX",
+                                        "originCity": "LAX",
+                                        "destinationCity": "NYC",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        fare_rules_payload = {
+            "fareRules": {
+                "carrier": "AA",
+                "code": "OUAZUNBX",
+                "ruleSets": [{"rules": [{"category": 16, "blocks": ["NON-REFUNDABLE"]}]}],
+            }
+        }
+        fake_client.summarize.side_effect = [booking_details_payload, fare_rules_payload]
+
+        server = create_server(client=fake_client, search_cache=SearchCache())
+        async with Client(server) as client:
+            search_res = await client.call_tool(
+                "ita_matrix_search_flights",
+                {
+                    "slices": [
+                        {
+                            "origin": "lax",
+                            "destination": "jfk",
+                            "date": "2027-03-10",
+                            "routeLanguage": "AA+",
+                            "commandLine": "-overnight",
+                        }
+                    ]
                 },
             )
+            self.assertTrue(search_res.data["ok"])
+            search_id = search_res.data["search_id"]
+            self.assertEqual(search_res.data["options"][0]["id"], "sol-001")
+            self.assertEqual(search_res.data["options"][0]["slices"][0]["carrierCodes"], ["AA"])
 
-        self.assertTrue(result.data["ok"])
-        self.assertEqual(result.data["options"][0]["departureDate"], "2026-09-01")
+            details_res = await client.call_tool(
+                "ita_matrix_get_booking_details",
+                {"search_id": search_id, "option_index": 0},
+            )
+            self.assertTrue(details_res.data["ok"])
+            self.assertEqual(details_res.data["summary"]["fareRuleKeys"][0]["fareKeys"], "0/0")
+
+            # Fare rules should reuse the cached bookingDetails without re-fetching bookingDetails.
+            rules_res = await client.call_tool(
+                "ita_matrix_get_fare_rules",
+                {"search_id": search_id, "option_index": 0},
+            )
+            self.assertTrue(rules_res.data["ok"])
+            self.assertIn("NON-REFUNDABLE", rules_res.data["fareRules"][0]["fareRules"]["fullText"])
+
+        self.assertEqual(fake_client.summarize.call_count, 2)
+
+    async def test_calendar_and_followup_cached_flow(self) -> None:
+        fake_client = MagicMock()
+        fake_client.search.side_effect = [
+            {
+                "session": "cal-sess",
+                "calendarOneWay": {
+                    "months": [
+                        {
+                            "year": 2027,
+                            "month": 3,
+                            "weeks": [{"days": [{"date": 10, "minPrice": "USD189.00", "solutionCount": 3}]}],
+                        }
+                    ]
+                },
+            },
+            {
+                "session": "exact-sess",
+                "solutionSet": "exact-set",
+                "solutionList": {"solutions": [{"id": "s1", "displayTotal": "USD189.00"}]},
+            },
+        ]
+
+        server = create_server(client=fake_client, search_cache=SearchCache())
+        async with Client(server) as client:
+            cal_res = await client.call_tool(
+                "ita_matrix_search_calendar",
+                {
+                    "trip_type": "one-way",
+                    "origin_codes": ["LAX"],
+                    "destination_codes": ["JFK"],
+                    "start_date": "2027-03-01",
+                    "end_date": "2027-03-31",
+                },
+            )
+            self.assertTrue(cal_res.data["ok"])
+            cal_id = cal_res.data["search_id"]
+            self.assertEqual(cal_res.data["options"][0]["departureDate"], "2027-03-10")
+
+            follow_res = await client.call_tool(
+                "ita_matrix_calendar_followup",
+                {"search_id": cal_id, "option_index": 0},
+            )
+            self.assertTrue(follow_res.data["ok"])
+            self.assertEqual(follow_res.data["parent_search_id"], cal_id)
+            self.assertEqual(follow_res.data["options"][0]["id"], "s1")
+
+    async def test_raw_request_rejects_full_urls(self) -> None:
+        server = create_server(client=MagicMock(), search_cache=SearchCache())
+        async with Client(server) as client:
+            res = await client.call_tool(
+                "ita_matrix_raw_request",
+                {"method": "GET", "path": "https://example.com/secret"},
+            )
+        self.assertFalse(res.data["ok"])
+        self.assertIn("relative", res.data["error"])
+
+    def test_require_auth_fails_closed_without_tokens(self) -> None:
+        with self.assertRaises(RuntimeError):
+            create_server(auth_token="", auth_tokens="", require_auth=True)
+
+    async def test_http_health_unauthenticated_and_mcp_bearer_auth(self) -> None:
+        secret = "super-secret-homelab-token"
+        server = create_server(
+            client=MagicMock(),
+            search_cache=SearchCache(),
+            auth_token=secret,
+            auth_tokens="",
+            require_auth=True,
+        )
+        app = server.http_app(path="/mcp", stateless_http=True)
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+                # /health is unauthenticated for Docker/Portainer monitoring
+                health = await http_client.get("/health")
+                self.assertEqual(health.status_code, 200)
+                body = health.json()
+                self.assertEqual(body["status"], "ok")
+                self.assertTrue(body["auth_enabled"])
+
+                # /mcp without Authorization header must be rejected
+                init_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-client", "version": "1.0.0"},
+                    },
+                }
+                mcp_headers = {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                }
+                no_auth = await http_client.post("/mcp", json=init_payload, headers=mcp_headers)
+                self.assertEqual(no_auth.status_code, 401)
+
+                # /mcp with wrong Bearer token must be rejected
+                wrong_auth = await http_client.post(
+                    "/mcp",
+                    json=init_payload,
+                    headers={**mcp_headers, "Authorization": "Bearer wrong-token"},
+                )
+                self.assertEqual(wrong_auth.status_code, 401)
+
+                # /mcp with valid Bearer token succeeds
+                valid_auth = await http_client.post(
+                    "/mcp",
+                    json=init_payload,
+                    headers={**mcp_headers, "Authorization": f"Bearer {secret}"},
+                )
+                self.assertEqual(valid_auth.status_code, 200)
+                self.assertIn("ITA Matrix MCP", valid_auth.text)
 
 
 if __name__ == "__main__":
