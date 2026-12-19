@@ -284,7 +284,7 @@ def build_exact_search_request(
     slice_index: int = 0,
     sorts: str = "default",
     filter_: JsonObject | None = None,
-    fare_keys: list[str] | None = None,
+    fare_keys: str | None = None,
     session: str | None = None,
     extra_inputs: JsonObject | None = None,
     extra_request_fields: JsonObject | None = None,
@@ -296,13 +296,15 @@ def build_exact_search_request(
     `isArrivalDate`, `timeRanges`, `commandLine`, `routeLanguage`, and `filter`.
     """
 
+    if fare_keys is not None and not isinstance(fare_keys, str):
+        raise ValueError("fare_keys must be a string such as '0/0'")
+
     inputs: JsonObject = {
         "filter": filter_,
         "page": build_page(current=page, size=page_size),
         "pax": _merge_pax(pax),
         "slices": [_normalize_exact_slice(s) for s in slices],
         "firstDayOfWeek": "SUNDAY",
-        "internalUser": False,
         "sliceIndex": slice_index,
         "sorts": sorts,
         "fareKeys": fare_keys,
@@ -449,7 +451,6 @@ def build_calendar_search_request(
         "pax": _merge_pax(pax),
         "slices": slices,
         "firstDayOfWeek": "SUNDAY",
-        "internalUser": False,
         "sliceIndex": slice_index,
         "sorts": sorts,
         "startDate": start_date,
@@ -500,6 +501,7 @@ def build_calendar_followup_request(
 
     request = deepcopy(base_calendar_request)
     inputs = request.setdefault("inputs", {})
+    inputs.pop("internalUser", None)
     original_slices = inputs.get("slices") or []
     if not original_slices:
         raise ValueError("Calendar followup requires base calendar slices")
@@ -638,7 +640,6 @@ def build_summarize_request(
     summarizer_set: str,
     solution: str | None = None,
     fare_keys: str | None = None,
-    selected: JsonObject | None = None,
     selected_slice_indices: list[int] | None = None,
     slice_index: int | None = None,
     page: JsonObject | None = None,
@@ -657,12 +658,14 @@ def build_summarize_request(
     request["summarizerSet"] = summarizer_set
     request["summarizers"] = summarizers_for_set(summarizer_set)
     inputs = request.setdefault("inputs", {})
+    inputs.pop("internalUser", None)
+    inputs.pop("selected", None)
     if solution is not None:
         inputs["solution"] = solution
     if fare_keys is not None:
+        if not isinstance(fare_keys, str):
+            raise ValueError("fare_keys must be a string such as '0/0'")
         inputs["fareKeys"] = fare_keys
-    if selected is not None:
-        inputs["selected"] = selected
     if selected_slice_indices is not None:
         _mark_selected_slices(inputs, selected_slice_indices)
     if slice_index is not None:
@@ -721,6 +724,9 @@ def build_timebar_view_request(
     solution_set: str,
     session: str,
     one_way: bool | None = None,
+    solution: str | None = None,
+    selected_slice_indices: list[int] | None = None,
+    slice_index: int | None = None,
     page: JsonObject | None = None,
     sorts: str | None = None,
     filters: JsonObject | None = None,
@@ -736,6 +742,9 @@ def build_timebar_view_request(
         solution_set=solution_set,
         session=session,
         summarizer_set="timebarsOneWay" if one_way else "timebar",
+        solution=solution,
+        selected_slice_indices=selected_slice_indices,
+        slice_index=slice_index,
         page=page,
         sorts=sorts,
         filters=filters,
@@ -843,7 +852,7 @@ def extract_fare_rule_keys(booking_details: JsonObject) -> list[JsonObject]:
         for fare_index, fare in enumerate(fares):
             keys.append(
                 {
-                    "fareKeys": f"{pricing_index}/{fare_index}",
+                    "fareKeys": fare.get("key") or f"{pricing_index}/{fare_index}",
                     "pricingIndex": pricing_index,
                     "fareIndex": fare_index,
                     "carrier": fare.get("carrier"),
@@ -911,11 +920,13 @@ def extract_fare_rules_text(fare_rules_response: JsonObject, *, include_raw: boo
                 }
             )
             rules.append(entry)
-            heading = " / ".join(str(value) for value in (entry.get("category"), entry.get("type")) if value)
+            heading = " / ".join(
+                str(value) for value in (entry.get("category"), entry.get("type")) if value is not None and value != ""
+            )
             full_text_parts.append(f"## {heading or f'Rule {rule_index}'}\n{text}" if text else f"## {heading}")
 
     summary: JsonObject = {
-        "carrier": fare_rules.get("carrier"),
+        "carrier": _location_code(fare_rules.get("carrier")),
         "code": fare_rules.get("code"),
         "originCity": fare_rules.get("originCity"),
         "destinationCity": fare_rules.get("destinationCity"),
@@ -1066,6 +1077,17 @@ def _solution_option(
     itinerary = solution.get("itinerary") if isinstance(solution.get("itinerary"), dict) else {}
     solution_id = solution.get("id") or row.get("id")
     slices = _solution_slices(solution)
+    itinerary_carriers = sorted(
+        {
+            str(code)
+            for carrier in (itinerary.get("carriers") or [])
+            if (code := _location_code(carrier))
+        }
+    )
+    single_carrier = _location_code(itinerary.get("singleCarrier"))
+    if not itinerary_carriers and single_carrier:
+        itinerary_carriers = [str(single_carrier)]
+    fallback_slice_carriers = itinerary_carriers if len(itinerary_carriers) == 1 else None
     option: JsonObject = {
         "index": index,
         "id": solution_id,
@@ -1074,9 +1096,13 @@ def _solution_option(
         "total": _first_present(row, solution, itinerary, keys=("total", "price")),
         "duration": _first_present(row, solution, itinerary, keys=("duration", "elapsedTime")),
         "distance": _first_present(row, solution, itinerary, keys=("distance",)),
+        "carrierCodes": itinerary_carriers or None,
         "advisories": _first_present(row, solution, itinerary, keys=("advisories", "warnings")),
         "sliceCount": len(slices),
-        "slices": [_summarize_solution_slice(slice_index, slice_) for slice_index, slice_ in enumerate(slices)],
+        "slices": [
+            _summarize_solution_slice(slice_index, slice_, fallback_carriers=fallback_slice_carriers)
+            for slice_index, slice_ in enumerate(slices)
+        ],
     }
     if include_raw:
         option["raw"] = deepcopy(row)
@@ -1137,10 +1163,10 @@ def _booking_leg_summary(index: int, leg: JsonObject) -> JsonObject:
 
 
 def _booking_pricing_summaries(details: JsonObject) -> list[JsonObject]:
-    pricings = details.get("pricings")
+    tickets = details.get("tickets") or []
+    pricings = tickets[0].get("pricings") if tickets and isinstance(tickets[0], dict) else None
     if not pricings:
-        tickets = details.get("tickets") or []
-        pricings = tickets[0].get("pricings") if tickets and isinstance(tickets[0], dict) else []
+        pricings = details.get("pricings") or []
     return [
         strip_none(
             {
@@ -1203,7 +1229,12 @@ def _summarize_solution_slices(solution: JsonObject) -> list[JsonObject]:
     ]
 
 
-def _summarize_solution_slice(index: int, slice_: JsonObject) -> JsonObject:
+def _summarize_solution_slice(
+    index: int,
+    slice_: JsonObject,
+    *,
+    fallback_carriers: list[str] | None = None,
+) -> JsonObject:
     segments = [segment for segment in slice_.get("segments", []) if isinstance(segment, dict)]
     legs = [
         leg
@@ -1228,7 +1259,8 @@ def _summarize_solution_slice(index: int, slice_: JsonObject) -> JsonObject:
             code = _location_code(raw_carrier)
             if code:
                 carrier_values.add(str(code))
-    carriers = sorted(carrier_values)
+    carriers = sorted(carrier_values) or (list(fallback_carriers) if fallback_carriers else [])
+    cabins = [str(cabin) for cabin in (slice_.get("cabins") or []) if cabin]
 
     flights = [
         str(_flight_number(flight))
@@ -1259,6 +1291,7 @@ def _summarize_solution_slice(index: int, slice_: JsonObject) -> JsonObject:
             "stopCount": stop_count,
             "stops": stop_codes or None,
             "carrierCodes": carriers or None,
+            "cabins": cabins or None,
             "flights": flights or None,
             "segmentCount": len(segments) if segments else None,
             "legCount": len(legs) if legs else None,
@@ -1268,7 +1301,7 @@ def _summarize_solution_slice(index: int, slice_: JsonObject) -> JsonObject:
 
 def _location_code(value: Any) -> Any:
     if isinstance(value, dict):
-        return value.get("code") or value.get("iataCode") or value.get("name") or value
+        return value.get("code") or value.get("iataCode") or value.get("name") or value.get("shortName") or value
     return value
 
 

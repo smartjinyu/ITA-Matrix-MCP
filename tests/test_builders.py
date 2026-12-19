@@ -49,6 +49,7 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(request["inputs"]["slices"][1]["destinations"], ["LAX"])
         self.assertEqual(request["inputs"]["pax"]["adults"], 1)
         self.assertNotIn("maxStopCount", request["inputs"])
+        self.assertNotIn("internalUser", request["inputs"])
 
     def test_exact_request_supports_multicity_and_extra_fields(self) -> None:
         request = build_exact_search_request(
@@ -211,6 +212,7 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(request["inputs"]["layover"], {"min": 5, "max": 10})
         self.assertEqual(request["inputs"]["cabin"], "PREMIUM-COACH")
         self.assertNotIn("maxStopCount", request["inputs"])
+        self.assertNotIn("internalUser", request["inputs"])
         self.assertEqual(request["inputs"]["slices"][0]["origins"], ["LAX"])
         self.assertEqual(request["inputs"]["slices"][1]["origins"], ["JFK"])
         self.assertEqual(len(request["inputs"]["slices"]), 2)
@@ -252,6 +254,62 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(request["inputs"]["slices"][0]["date"], "2026-09-10")
         self.assertEqual(request["inputs"]["slices"][1]["date"], "2026-09-17")
         self.assertEqual(request["inputs"]["layover"], {"min": 7, "max": 7})
+        self.assertNotIn("internalUser", request["inputs"])
+
+    def test_followup_and_summarize_strip_legacy_internal_user(self) -> None:
+        base_calendar = build_calendar_search_request(
+            trip_type="one-way",
+            origin_codes=["LAX"],
+            destination_codes=["JFK"],
+            start_date="2026-09-01",
+            end_date="2026-09-30",
+            extra_inputs={"internalUser": False},
+        )
+        followup = build_calendar_followup_request(
+            base_calendar_request=base_calendar,
+            calendar_session="calendar-session",
+            departure_date="2026-09-10",
+        )
+        self.assertNotIn("internalUser", followup["inputs"])
+
+        base_exact = build_one_way_exact_request(
+            origin_codes=["LAX"],
+            destination_codes=["JFK"],
+            departure_date="2026-09-10",
+            extra_inputs={"internalUser": False, "selected": {"0": True}},
+        )
+        summary = build_summarize_request(
+            base_search_request=base_exact,
+            solution_set="solution-set",
+            session="session-id",
+            summarizer_set="viewDetails",
+            solution="solution-set/solution-id",
+        )
+        self.assertNotIn("internalUser", summary["inputs"])
+        self.assertNotIn("selected", summary["inputs"])
+
+    def test_fare_keys_rejects_non_string(self) -> None:
+        with self.assertRaises(ValueError):
+            build_one_way_exact_request(
+                origin_codes=["LAX"],
+                destination_codes=["JFK"],
+                departure_date="2026-09-10",
+                fare_keys=["0/0"],  # type: ignore[arg-type]
+            )
+        base = build_one_way_exact_request(
+            origin_codes=["LAX"],
+            destination_codes=["JFK"],
+            departure_date="2026-09-10",
+        )
+        with self.assertRaises(ValueError):
+            build_summarize_request(
+                base_search_request=base,
+                solution_set="solution-set",
+                session="session-id",
+                summarizer_set="viewRules",
+                solution="solution-set/solution-id",
+                fare_keys=["0/0"],  # type: ignore[arg-type]
+            )
 
     def test_calendar_round_trip_slice_fields_and_followup_preservation(self) -> None:
         base = build_calendar_search_request(
@@ -458,6 +516,9 @@ class BuilderTests(unittest.TestCase):
             base_search_request=round_trip_base,
             solution_set="solution-set",
             session="session-id",
+            solution="solution-set/slice-solution-id",
+            selected_slice_indices=[0],
+            slice_index=1,
         )
         one_way_timebar = build_timebar_view_request(
             base_search_request=one_way_base,
@@ -475,6 +536,9 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(by_slice["inputs"]["solution"], "solution-set/slice-solution-id")
         self.assertTrue(by_slice["inputs"]["slices"][0]["selected"])
         self.assertEqual(timebar["summarizerSet"], "timebar")
+        self.assertEqual(timebar["inputs"]["solution"], "solution-set/slice-solution-id")
+        self.assertTrue(timebar["inputs"]["slices"][0]["selected"])
+        self.assertEqual(timebar["inputs"]["sliceIndex"], 1)
         self.assertEqual(one_way_timebar["summarizerSet"], "timebarsOneWay")
         self.assertEqual(complete["summarizerSet"], "bySliceComplete")
         self.assertEqual(complete["inputs"]["solution"], "solution-set/solution-id")
@@ -576,6 +640,59 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(summary["pricings"][0]["fares"][0]["code"], "Y")
         self.assertEqual(summary["fareRuleKeys"][0]["fareKeys"], "0/0")
 
+    def test_extract_booking_details_summary_live_shape_prefers_ticket_pricings_and_aircraft_shortname(self) -> None:
+        summary = extract_booking_details_summary(
+            {
+                "bookingDetails": {
+                    "id": "live-id",
+                    "displayTotal": "USD153.40",
+                    "passengerCount": 1,
+                    "itinerary": {
+                        "slices": [
+                            {
+                                "origin": {"code": "LAX"},
+                                "destination": {"code": "JFK"},
+                                "segments": [
+                                    {
+                                        "carrier": {"code": "B6", "shortName": "JetBlue"},
+                                        "flight": {"number": 224},
+                                        "legs": [{"aircraft": {"shortName": "Airbus A320"}}],
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                    "pricings": [{"displayPrice": "USD153.40"}],
+                    "tickets": [
+                        {
+                            "pricings": [
+                                {
+                                    "displayPrice": "USD153.40",
+                                    "fareCalculations": [{"lines": ["LAX B6 NYC 128.37PI2QUEY1"]}],
+                                    "notes": ["Non-refundable."],
+                                    "fares": [
+                                        {
+                                            "key": "0/0",
+                                            "carrier": "B6",
+                                            "code": "PI2QUEY1",
+                                            "originCity": "LAX",
+                                            "destinationCity": "NYC",
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ],
+                }
+            }
+        )
+
+        self.assertEqual(summary["slices"][0]["segments"][0]["legs"][0]["aircraft"], "Airbus A320")
+        self.assertEqual(summary["pricings"][0]["fareCount"], 1)
+        self.assertEqual(summary["pricings"][0]["fares"][0]["code"], "PI2QUEY1")
+        self.assertEqual(summary["pricings"][0]["notes"], ["Non-refundable."])
+        self.assertEqual(summary["fareRuleKeys"][0]["fareKeys"], "0/0")
+
     def test_extract_fare_rules_text_handles_string_and_object_blocks(self) -> None:
         summary = extract_fare_rules_text(
             {
@@ -604,7 +721,22 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(summary["ruleCount"], 2)
         self.assertEqual(summary["rules"][0]["blocks"][0]["text"], "APPLICATION TEXT")
         self.assertEqual(summary["rules"][1]["blocks"][0]["title"], "Reservations")
+        self.assertIn("## 0\nAPPLICATION TEXT", summary["fullText"])
         self.assertIn("BOOK 21 DAYS", summary["fullText"])
+
+    def test_extract_fare_rules_text_normalizes_carrier_object(self) -> None:
+        summary = extract_fare_rules_text(
+            {
+                "fareRules": {
+                    "carrier": {"code": "B6", "shortName": "JetBlue"},
+                    "code": "PI2QUEY1",
+                    "ruleSets": [{"rules": [{"category": 0, "blocks": ["APP"]}]}],
+                }
+            }
+        )
+
+        self.assertEqual(summary["carrier"], "B6")
+        self.assertIn("## 0\nAPP", summary["fullText"])
 
     def test_extract_solution_options(self) -> None:
         options = extract_solution_options(
@@ -684,6 +816,38 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(options[0]["slices"][0]["flights"], ["AA118"])
         self.assertEqual(options[0]["slices"][0]["stops"], ["ORD"])
         self.assertEqual(options[0]["slices"][0]["stopCount"], 1)
+
+    def test_extract_solution_options_reads_itinerary_carriers_and_slice_cabins(self) -> None:
+        options = extract_solution_options(
+            {
+                "session": "session-id",
+                "solutionSet": "solution-set",
+                "solutionList": {
+                    "solutions": [
+                        {
+                            "id": "live-sol",
+                            "displayTotal": "USD153.40",
+                            "itinerary": {
+                                "carriers": [{"code": "B6", "shortName": "JetBlue"}],
+                                "singleCarrier": {"code": "B6", "shortName": "JetBlue"},
+                                "slices": [
+                                    {
+                                        "origin": {"code": "LAX"},
+                                        "destination": {"code": "JFK"},
+                                        "flights": ["B6224"],
+                                        "cabins": ["COACH"],
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+
+        self.assertEqual(options[0]["carrierCodes"], ["B6"])
+        self.assertEqual(options[0]["slices"][0]["carrierCodes"], ["B6"])
+        self.assertEqual(options[0]["slices"][0]["cabins"], ["COACH"])
 
     def test_extract_calendar_options_unwraps_api_envelope(self) -> None:
         options = extract_calendar_options(

@@ -160,7 +160,7 @@ Current MCP coverage:
 
 ## Search Request Shape
 
-The backend accepts `/v1/search` without `bgProgramResponse`; the browser normally adds it from a Google WAA challenge, but direct tests returned `200` without it.
+The backend accepts `/v1/search` without `bgProgramResponse`; the browser normally adds it from a Google WAA challenge, but direct tests returned `200` without it. Do not send `inputs.internalUser`; upstream Google API removed that field and rejects it with `400 INVALID_ARGUMENT` (`Unknown name "internalUser" at 'inputs'`).
 
 Exact round-trip minimal body verified:
 
@@ -190,7 +190,6 @@ Exact round-trip minimal body verified:
       {"origins": ["JFK"], "destinations": ["LAX"], "date": "2026-09-17", "dateModifier": {"minus": 0, "plus": 0}, "isArrivalDate": false}
     ],
     "firstDayOfWeek": "SUNDAY",
-    "internalUser": false,
     "sliceIndex": 0,
     "sorts": "default",
     "cabin": "COACH",
@@ -216,7 +215,6 @@ summarizer set, and one slice. Live direct REST verification returned normal
       {"origins": ["LAX"], "destinations": ["JFK"], "date": "2026-09-10", "dateModifier": {"minus": 0, "plus": 0}, "isArrivalDate": false}
     ],
     "firstDayOfWeek": "SUNDAY",
-    "internalUser": false,
     "sliceIndex": 0,
     "sorts": "default",
     "cabin": "COACH",
@@ -256,7 +254,6 @@ Fuzzy/calendar round-trip minimal body verified:
       {"origins": ["JFK"], "destinations": ["LAX"]}
     ],
     "firstDayOfWeek": "SUNDAY",
-    "internalUser": false,
     "sliceIndex": 0,
     "sorts": "default",
     "startDate": "2026-09-01",
@@ -558,7 +555,7 @@ Selected-slice follow-up request after choosing a first-slice flight:
 ```
 
 Important: the frontend does not send a top-level `inputs.selected` for this
-flow. It sends a boolean `selected` on each slice and sends the chosen flight id
+flow (and the upstream API rejects `inputs.selected` with `400 INVALID_ARGUMENT`). It sends a boolean `selected` on each slice and sends the chosen flight id
 as `inputs.solution`.
 
 Slice-selection complete request:
@@ -592,7 +589,7 @@ Fare rules verified:
 - Source shows the web UI opens fare rules with `summarizerSet: "viewRules"` and `summarizers: ["fareRules"]`.
 - The request must include both:
   - `inputs.solution`: `<solutionSet>/<solutionId>`
-  - `inputs.fareKeys`: `<pricingIndex>/<fareIndex>`
+  - `inputs.fareKeys`: `<pricingIndex>/<fareIndex>` (must be a string, not a JSON array; arrays return `400 INVALID_ARGUMENT`)
 - `pricingIndex` is the zero-based index into `bookingDetails.tickets[0].pricings`.
 - `fareIndex` is the zero-based index into that pricing's `fares` list.
 - Live direct REST verification returned complete raw rule text blocks for `fareKeys: "0/0"` and `fareKeys: "0/1"` when the solution had two fares.
