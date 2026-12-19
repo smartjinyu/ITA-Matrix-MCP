@@ -23,6 +23,9 @@ JsonObject = dict[str, Any]
 
 MATRIX_WEB_URL = "https://matrix.itasoftware.com/"
 _ALKALI_BUNDLE_RE = re.compile(r'src="(//www\.gstatic\.com/alkali/[^"]+\.js)"')
+_MATRIX_API_KEY_RE = re.compile(
+    r"""(?:\.matrix\s*=|\["matrix"\]\s*=|\['matrix'\]\s*=|(?<![-\w])matrix\s*:)\s*["'](AIza[0-9A-Za-z_-]{35})["']"""
+)
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{35}")
 
 TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -316,6 +319,12 @@ class ItaMatrixClient:
                 bundle = session.get(bundle_url, timeout=timeout, proxies=proxies)
                 if bundle.status_code >= 400:
                     continue
+                matrix_keys = _MATRIX_API_KEY_RE.findall(bundle.text)
+                if matrix_keys:
+                    for candidate in matrix_keys:
+                        if candidate != self.api_key:
+                            return candidate
+                    return matrix_keys[0]
                 keys = _API_KEY_RE.findall(bundle.text)
                 if keys:
                     for candidate in keys:
@@ -593,6 +602,9 @@ class ItaMatrixClient:
         radius: float,
         units: str = "MI",
     ) -> Any:
+        normalized_units = units.strip().upper()
+        if normalized_units not in {"MI", "KM"}:
+            raise ValueError("units must be 'MI' or 'KM'")
         return self.request(
             "POST",
             "/v1/geosearch/findairportsnearcoords",
@@ -600,7 +612,7 @@ class ItaMatrixClient:
                 "latitude": latitude,
                 "longitude": longitude,
                 "radius": radius,
-                "units": units,
+                "units": normalized_units,
             },
         )
 

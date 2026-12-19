@@ -551,6 +551,30 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cur2.data["cached"])
         self.assertEqual(fake_client.list_currencies.call_count, 1)
 
+    async def test_find_airports_near_coords_normalizes_units_before_client_call(self) -> None:
+        fake_client = MagicMock()
+        fake_client.routes = (None,)
+        fake_client.find_airports_near_coords.return_value = {"locations": [{"code": "SFO"}]}
+
+        server = create_server(
+            client=fake_client,
+            search_cache=SearchCache(),
+            static_cache=TTLCache(ttl_seconds=86400.0),
+        )
+        async with Client(server) as client:
+            res = await client.call_tool(
+                "ita_matrix_find_airports_near_coords",
+                {"latitude": 37.6213, "longitude": -122.379, "radius": 50, "units": " mi "},
+            )
+
+        self.assertTrue(res.data["ok"])
+        fake_client.find_airports_near_coords.assert_called_once_with(
+            37.6213,
+            -122.379,
+            radius=50,
+            units="MI",
+        )
+
     async def test_http_health_unauthenticated_and_mcp_bearer_auth(self) -> None:
         secret = "super-secret-homelab-token"
         fake_client = MagicMock()

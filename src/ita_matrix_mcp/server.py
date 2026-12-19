@@ -804,6 +804,9 @@ def create_server(
                     base_search_request=entry.request,
                     solution_set=entry.solution_set,
                     session=entry.session,
+                    solution=resolved_solution,
+                    selected_slice_indices=selected_slice_indices,
+                    slice_index=slice_index,
                     page=page_obj,
                     sorts=sorts,
                     filters=filters,
@@ -1081,13 +1084,14 @@ def create_server(
     ) -> JsonObject:
         """Find airports within a radius (MI or KM) of latitude/longitude coordinates."""
 
+        normalized_units = units.strip().upper()
         cache_key = canonical_cache_key(
             "geo",
             {
                 "lat": round(latitude, 4),
                 "lon": round(longitude, 4),
                 "radius": radius,
-                "units": units.upper(),
+                "units": normalized_units,
             },
         )
         return _api_result(
@@ -1096,7 +1100,7 @@ def create_server(
             latitude,
             longitude,
             radius=radius,
-            units=units,
+            units=normalized_units,
             static_cache=lookup_cache,
             cache_key=cache_key,
             force_refresh=force_refresh,

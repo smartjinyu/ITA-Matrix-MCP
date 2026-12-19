@@ -140,6 +140,49 @@ class ClientTests(unittest.TestCase):
 
         self.assertEqual(discovered, fresh_key)
 
+    def test_discover_api_key_prefers_production_matrix_key_over_other_bundle_keys(self) -> None:
+        people_key = "AIzaSyBMkT3C6wEWAJmpaF6WXKs1W9CThdaYuq8"
+        waa_key = "AIzaSyBGb5fGAyC-pRcRU6MUHb__b_vKha71HRE"
+        qa_key = "AIzaSyAtYgaOtiI_lR5HgGHDpNZkKBFhp2YA4cE"
+        prod_matrix_key = "AIzaSyBH1mte6BdKzvf0c2mYprkyvfHCRWmfX7g"
+        uat_key = "AIzaSyBt5zVppRPyK7vl4Mi-n_ekUO-mxRSIAK4"
+        bundle_js = (
+            f'people("{people_key}"); waa="{waa_key}"; '
+            f'j6.DEFAULT="{qa_key}",j6.matrix="{prod_matrix_key}",'
+            f'j6["matrix-uat"]="{uat_key}"'
+        )
+        # Even when client already holds prod_matrix_key, discover_api_key must not return an unrelated key.
+        client = ItaMatrixClient(api_key=prod_matrix_key)
+        fake_session = MagicMock()
+        fake_session.get.side_effect = [
+            FakeResponse(
+                200,
+                text='<script src="//www.gstatic.com/alkali/prod.js"></script>',
+                content_type="text/html",
+            ),
+            FakeResponse(200, text=bundle_js, content_type="application/javascript"),
+        ]
+
+        with patch.object(ItaMatrixClient, "_get_session", return_value=fake_session):
+            discovered = client.discover_api_key()
+
+        self.assertEqual(discovered, prod_matrix_key)
+
+    def test_find_airports_near_coords_normalizes_and_validates_units(self) -> None:
+        client = ItaMatrixClient(max_retries=0)
+        captured: dict[str, object] = {}
+
+        def fake_send(method, url, *, params, json, headers, timeout, proxy_url=None):
+            captured["body"] = json
+            return FakeResponse(200, {"locations": []})
+
+        with patch.object(ItaMatrixClient, "_send_http_request", side_effect=fake_send):
+            client.find_airports_near_coords(37.62, -122.38, radius=50, units=" mi ")
+
+        self.assertEqual(captured["body"]["units"], "MI")
+        with self.assertRaises(ValueError):
+            client.find_airports_near_coords(37.62, -122.38, radius=50, units="NM")
+
     def test_thread_local_session_pooling_and_close(self) -> None:
         client = ItaMatrixClient()
         fake_session = MagicMock()
